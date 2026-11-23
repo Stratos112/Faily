@@ -95,6 +95,7 @@ def _foley(lib: Library) -> list[Path]:
 CATEGORIES: list[tuple[str, str, str, Callable[[Library], list[Path]], bool]] = [
     ("history",   "Generated clip history",      "Every clip generated for each character (favorites are kept)", _per_char("history"), True),
     ("model_try", "Model audition renders",      "Test lines rendered from the MODELS tab",                      _per_char("model_try", "piper_preview_long.wav", "piper_ref_sample.wav"), True),
+    ("platter",   "Sample platter clips",        "Setups the inflation wizard's sample platter rendered (only the last platter is kept)", _per_char("sample_platter"), True),
     ("tmp",       "Scratch files",               "Import staging, edit previews, qualify previews",              _misc("_tmp"), True),
     ("candidates", "Unchosen checkpoints",       "Exported audition checkpoints not saved as models",            _per_char("piper_candidates", skip_training=True), True),
     ("trash",     "Reference trash",             "Clips you deleted while qualifying",                           _per_char("refs_trash"), False),

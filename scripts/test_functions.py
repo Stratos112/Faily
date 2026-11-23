@@ -3887,6 +3887,183 @@ class TestRepoHygiene(unittest.TestCase):
         self.assertEqual(dups, [])
 
 
+class TestSamplePlatter(Sandboxed):
+    """modules/sample_platter.py: the inflation wizard's backend/settings comparison."""
+
+    def setUp(self):
+        super().setUp()
+        from faily.modules import sample_platter as SP
+        from faily.modules.vc import BACKENDS
+        self.SP, self.B = SP, BACKENDS
+
+    def test_grids_stay_inside_each_backends_slider_ranges(self):
+        for size, grid in self.SP.GRIDS.items():
+            for backend, pts in grid.items():
+                self.assertIn(backend, self.B, f"{size}: unknown backend {backend}")
+                p1, p2 = self.B[backend]["param1"], self.B[backend]["param2"]
+                for a, b in pts:
+                    self.assertTrue(p1["min"] <= a <= p1["max"] and p2["min"] <= b <= p2["max"], (backend, a, b))
+        quick = self.SP.grid_configs("quick", self.SP.available_backends(True))
+        self.assertEqual(len({c["id"] for c in quick}), len(quick))
+        self.assertLess(len(quick), len(self.SP.grid_configs("broad", self.SP.available_backends(True))))
+
+    def test_f5_needs_transcripts(self):
+        self.assertIn("f5_tts", self.SP.available_backends(True))
+        self.assertNotIn("f5_tts", self.SP.available_backends(False))
+
+    def test_refine_nudges_each_setting_within_range_and_skips_known_setups(self):
+        cfg = self.SP._config("chatterbox", 0.9, 0.3)
+        new = self.SP.refine_configs(cfg, {cfg["id"]})
+        p1, p2 = self.B["chatterbox"]["param1"], self.B["chatterbox"]["param2"]
+        self.assertTrue(new)
+        for c in new:
+            self.assertTrue(p1["min"] <= c["p1"] <= p1["max"] and p2["min"] <= c["p2"] <= p2["max"], c["id"])
+            self.assertTrue((c["p1"] == 0.9) != (c["p2"] == 0.3), "exactly one setting moves")
+            self.assertTrue(c["origin"].startswith("refine:"))
+        self.assertNotIn(cfg["id"], {c["id"] for c in new})
+        again = self.SP.refine_configs(cfg, {cfg["id"], *(c["id"] for c in new)})
+        self.assertEqual(again, [])                                       # all already on the platter
+        f5 = self.SP.refine_configs(self.SP._config("f5_tts", 32, 1.0), set())
+        self.assertTrue(all(isinstance(c["p1"], int) for c in f5))        # whole-number steps stay ints
+
+    def test_pick_lines_spans_categories_without_digits(self):
+        bank = {"conversation": ["I really didn't think you would come back so soon tonight."],
+                "intonation": ["Are you seriously going to wear that to the party tonight?", "Short one?"],
+                "sibilance": ["She sells sea shells by the sea shore every single summer.", "Call 911 now please or else."],
+                "everyday": ["I need to pick up milk and bread on the way home today."]}
+        lines = self.SP.pick_lines(bank, 3, seed=0)
+        self.assertEqual([l["category"] for l in lines], ["conversation", "intonation", "sibilance"])
+        self.assertTrue(all(not re.search(r"\d", l["text"]) for l in lines))
+        self.assertEqual(len(self.SP.pick_lines(bank, 5, seed=0)), 4)     # runs out gracefully
+
+    def test_cer(self):
+        self.assertEqual(self.SP.char_error_rate("ABC", "ABC"), 0.0)
+        self.assertAlmostEqual(self.SP.char_error_rate("ABCD", "ABXD"), 0.25)
+        self.assertEqual(self.SP.normalize_for_cer("Hi, it's 3 o'clock!"), "HI IT'S THREE O'CLOCK")
+
+    @regression("F5 clips read as 18 semitones of pitch range: ~25% of voiced frames at ~94 Hz (creak or a "
+                "pitch-tracker subharmonic) dominated the 10th percentile.",
+                "Keep sample_platter.pitch_stats taking the range on frames near the median and reporting the rest as creak.")
+    def test_pitch_range_ignores_creak_and_reports_it(self):
+        rng = np.random.default_rng(0)
+        voice = 235 * 2 ** (rng.uniform(-2, 2, 300) / 12)                   # +-2 semitones around 235 Hz
+        st = self.SP.pitch_stats(np.concatenate([voice, np.full(100, 94.0)]))
+        self.assertLess(st["pitch_range"], 4.5)
+        self.assertAlmostEqual(st["creak"], 25.0, delta=1.0)
+        self.assertEqual(self.SP.pitch_stats(np.array([200.0, 210.0]))["pitch_range"], None)
+
+    def test_sibilance_reads_louder_s_sounds_closer_to_zero(self):
+        sr, rng = 44100, np.random.default_rng(1)
+        t = np.arange(int(0.3 * sr)) / sr
+        vowel = 0.3 * np.sin(2 * np.pi * 220 * t) + 0.1 * np.sin(2 * np.pi * 660 * t)
+        from scipy.signal import butter, sosfilt
+        hiss = sosfilt(butter(6, [5000, 9000], "bandpass", fs=sr, output="sos"), rng.normal(0, 1, len(t)))
+        hiss /= np.abs(hiss).max()
+        quiet = np.concatenate([vowel, 0.03 * hiss] * 4)
+        loud = np.concatenate([vowel, 0.3 * hiss] * 4)
+        a, b = self.SP.sibilance(quiet, sr), self.SP.sibilance(loud, sr)
+        self.assertIsNotNone(a)
+        self.assertGreater(b, a + 10)
+        self.assertIsNone(self.SP.sibilance(quiet, 16000))                  # no 4.5-10 kHz band at 16 kHz
+
+    @regression("Platter reliability read 0-33% on clean clips: clip_quality_issues calls a tightly trimmed 2-3 s line "
+                "'noisy' (its quietest 0.2 s is still speech) and a single full-scale sample 'clipping'.",
+                "Keep sample_platter.clip_flags (not clip_quality_issues) deciding a platter clip's reliability.")
+    def test_clip_flags_only_flag_real_defects(self):
+        ok = {"dur": 2.4, "words": 7, "cer": 4.0, "clip_frac": 0.004}
+        self.assertEqual(self.SP.clip_flags(ok), [])
+        self.assertTrue(self.SP.clip_flags({**ok, "cer": 60.0}))
+        self.assertTrue(self.SP.clip_flags({**ok, "dur": 0.2}))
+        self.assertTrue(self.SP.clip_flags({**ok, "dur": 20.0}))          # 0.35 words/s: stalled
+        self.assertTrue(self.SP.clip_flags({**ok, "clip_frac": 0.5}))
+
+    def test_fit_is_100_when_the_clips_match_the_recordings(self):
+        t = {"ltas": list(np.linspace(-1, 1, 64)), "match_ceiling": 99.0, "pitch": 250.0, "pitch_range": 5.0,
+             "wps": 2.5, "sib": -8.0, "creak": 1.0, "cer": 30.0}
+        same = {**t, "cer": 3.0}
+        f = self.SP.fit(same, t, ok=3, total=3)
+        for k in self.SP.FIT_WEIGHTS:
+            self.assertGreaterEqual(f[k], 99, k)
+        self.assertGreaterEqual(f["overall"], 99)
+        flat = self.SP.fit({**same, "pitch_range": 2.5, "sib": 0.0, "creak": 25.0}, t, ok=3, total=3)
+        self.assertLess(flat["melody"], 50); self.assertLess(flat["sibilance"], 25); self.assertLess(flat["creak"], 5)
+        self.assertLess(flat["overall"], f["overall"])
+        sparse = self.SP.fit({"cer": 3.0}, {}, ok=0, total=0)            # missing parts are left out, not zeroed
+        self.assertEqual(sparse["overall"], 100.0)
+        self.assertAlmostEqual(sum(self.SP.FIT_WEIGHTS.values()), 1.0)
+
+    def test_state_roundtrip_and_ranking(self):
+        make_char("alice", refs=1)
+        cfgs = self.SP.grid_configs("quick", ["chatterbox"])
+        st = self.SP.new_state("alice", "quick", cfgs, [{"category": "conversation", "text": "Hello there friend."}])
+        cfgs[0].update(status="done", fit={"overall": 40}); cfgs[1].update(status="done", fit={"overall": 80})
+        cfgs[2]["status"] = "running"
+        self.SP.save_state("alice", st)
+        got = self.SP.load_state("alice")
+        self.assertEqual(got["configs"][2]["status"], "pending")            # interrupted -> runs again
+        self.assertEqual([c["fit"].get("overall") for c in self.SP.ranked(got)], [80, 40, None])
+        self.assertTrue(str(self.SP.platter_dir("alice")).endswith("alice/sample_platter"))
+        self.SP.clear("alice")
+        self.assertIsNone(self.SP.load_state("alice"))
+
+    def test_estimate_prefers_measured_speed(self):
+        cfgs = self.SP.grid_configs("quick", ["xtts_v2"])
+        guess = self.SP.estimate_seconds(cfgs, 3)
+        fast = self.SP.estimate_seconds(cfgs, 3, {"configs": [{"backend": "xtts_v2", "gen_seconds_per_clip": 1.0}]})
+        self.assertLess(fast, guess)
+
+    def _fake_run(self, cancel_after=None):
+        import contextlib
+        make_char("alice", refs=2)
+        lines = [{"category": "conversation", "text": "One two three four five."},
+                 {"category": "intonation", "text": "Is this the sixth line here?"}]
+        st = self.SP.new_state("alice", "quick", [self.SP._config("chatterbox", 0.5, 0.5),
+                                                  self.SP._config("xtts_v2", 0.75, 1.0)], lines)
+        calls, cancel = [], [False]
+
+        def fake_generate(text, ref, prog, out_dir, backend, p1, p2, ref_text, char):
+            calls.append((backend, p1, p2, text))
+            if cancel_after and len(calls) >= cancel_after:
+                cancel[0] = True
+            return write_wav(Path(out_dir) / f"gen{len(calls)}.wav", speechish(2.0, seed=len(calls)))
+
+        @contextlib.contextmanager
+        def fake_ref(*a, **k):
+            yield Path("ref.wav"), "ref text"
+        meas = lambda p, text, with_clarity=True: {"ltas": list(np.linspace(-1, 1, 64)), "dur": 2.0, "words": 5,
+                                                   "pitch": 250.0, "pitch_range": 4.0, "creak": 0.0, "cer": 5.0, "sib": -9.0}
+        with mock.patch.object(self.SP, "generate", fake_generate), mock.patch.object(self.SP, "build_ref_audio", fake_ref), \
+                mock.patch.object(self.SP, "measure_clip", meas), \
+                mock.patch.object(self.SP, "target_metrics", lambda c: {"ltas": list(np.linspace(-1, 1, 64)), "pitch": 250.0,
+                                                                        "pitch_range": 5.0, "wps": 2.5, "sib": -9.0, "creak": 0.0}):
+            out = asyncio.run(self.SP.run("alice", st, cancel))
+        return out, calls
+
+    def test_run_scores_every_setup_on_the_same_lines(self):
+        out, calls = self._fake_run()
+        self.assertEqual(len(calls), 4)
+        self.assertEqual({c[3] for c in calls[:2]}, {c[3] for c in calls[2:]})     # same lines for each setup
+        for c in out["configs"]:
+            self.assertEqual(c["status"], "done")
+            self.assertEqual([x["path"].rsplit("/", 1)[-1] for x in c["clips"]], ["line1.wav", "line2.wav"])
+            self.assertTrue((P.CHARACTERS_DIR / "alice" / c["clips"][0]["path"]).exists())
+            self.assertIsNotNone(c["fit"]["overall"])
+        self.assertEqual(self.SP.load_state("alice")["configs"][1]["status"], "done")
+
+    def test_stopping_mid_setup_leaves_it_to_run_again(self):
+        out, calls = self._fake_run(cancel_after=3)
+        st = {c["backend"]: c["status"] for c in out["configs"]}
+        self.assertEqual(st, {"chatterbox": "done", "xtts_v2": "pending"})
+        self.assertEqual(next(c for c in out["configs"] if c["backend"] == "xtts_v2")["clips"], [])
+
+    def test_wizard_offers_the_platter_and_applies_its_pick(self):
+        import inspect
+        from faily.ui.tabs import inflation_dialog as D
+        src = inspect.getsource(D.open_inflation_dialog)
+        self.assertIn("open_sample_platter(char_name, has_transcripts, _use_setup)", src)
+        self.assertIn("_rebuild_params((p1, p2))", src)
+
+
 if __name__ == "__main__":
     argv = sys.argv[1:]
     if "--report" in argv:

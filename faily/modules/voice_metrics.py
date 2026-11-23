@@ -49,9 +49,10 @@ def _sentences_hash() -> str:
 
 # ── one clip ─────────────────────────────────────────────────────────────────
 
-def measure_audio(x: np.ndarray, sr: int, text: str | None = None) -> dict | None:
+def measure_audio(x: np.ndarray, sr: int, text: str | None = None, return_f0: bool = False) -> dict | None:
     """The measures for one clip (mono or not, any rate). wps only when `text` is given.
-    None for a clip too short or quiet to measure."""
+    None for a clip too short or quiet to measure. return_f0 adds "f0": the voiced pitch
+    track (Hz) the pitch measures came from, for callers that want their own statistics."""
     import librosa
 
     x = np.asarray(x, dtype=np.float32)
@@ -94,6 +95,8 @@ def measure_audio(x: np.ndarray, sr: int, text: str | None = None) -> dict | Non
     }
     if text:
         out["words"] = len(text.split())
+    if return_f0:
+        out["f0"] = f0
     return out
 
 

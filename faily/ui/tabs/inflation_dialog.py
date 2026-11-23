@@ -22,6 +22,7 @@ from faily.modules.importer import stage_inflated
 from faily.modules import autoqualify as AQ
 from faily.ui.components import section_label, show_error, model_picker, bind_play, output_url, overlay_host
 from faily.ui.tabs.qualify_dialog import open_qualify_dialog
+from faily.ui.tabs.sample_platter_dialog import open_sample_platter
 
 def _section_row(text: str, tip: str):
     with ui.row().classes("items-center gap-1"):
@@ -322,17 +323,27 @@ def open_inflation_dialog(char_name: str, on_committed: Callable[[], None], pres
                         "clips, which F5-TTS requires]"
                     )
 
+                with ui.row().classes("w-full items-center gap-2 px-3 py-2 rounded border border-[#2a2410] bg-[#110e05]"):
+                    ui.label(
+                        "Not sure which backend or settings? The sample platter renders a few lines with a "
+                        "spread of setups and scores each against this character's recordings."
+                    ).classes("text-[#888] font-mono text-[10px] leading-snug flex-grow")
+                    ui.button("SAMPLE PLATTER…", icon="restaurant",
+                              on_click=lambda: open_sample_platter(char_name, has_transcripts, _use_setup)).props(
+                        "outline dense color=amber").classes("font-mono shrink-0")
+
+                picker_box = ui.column().classes("w-full gap-1")
                 params_col = ui.column().classes("w-full gap-4 mt-2")
 
-                def _rebuild_params():
+                def _rebuild_params(values: tuple[float, float] | None = None):
                     params_col.clear()
                     cfg = BACKENDS[_backend[0]]
                     with params_col:
-                        for p, pval in ((cfg["param1"], _param1), (cfg["param2"], _param2)):
-                            pval[0] = p["default"]
+                        for i, (p, pval) in enumerate(((cfg["param1"], _param1), (cfg["param2"], _param2))):
+                            pval[0] = values[i] if values else p["default"]
                             _section_row(p["label"], p["tooltip"])
                             with ui.row().classes("w-full items-center gap-3"):
-                                lbl = ui.label(f"{p['default']:.2f}" if p["step"] < 1 else str(int(p["default"]))).classes(
+                                lbl = ui.label(f"{pval[0]:.2f}" if p["step"] < 1 else str(int(pval[0]))).classes(
                                     "font-mono text-[10px] text-amber-400 w-10 shrink-0 text-right"
                                 )
                                 def _on_change(e, pval=pval, lbl=lbl, step=p["step"]):
@@ -340,15 +351,27 @@ def open_inflation_dialog(char_name: str, on_committed: Callable[[], None], pres
                                     lbl.set_text(f"{e.value:.2f}" if step < 1 else str(int(e.value)))
                                 ui.slider(
                                     min=p["min"], max=p["max"], step=p["step"],
-                                    value=p["default"], on_change=_on_change,
+                                    value=pval[0], on_change=_on_change,
                                 ).classes("flex-grow").props("color=amber")
 
                 def _on_backend(key: str):
                     _backend[0] = key
                     _rebuild_params()
 
-                model_picker(backend_opts, _backend[0], _on_backend)
-                _rebuild_params()
+                def _build_picker():
+                    picker_box.clear()
+                    with picker_box:
+                        model_picker(backend_opts, _backend[0], _on_backend)
+
+                def _use_setup(backend: str, p1: float, p2: float):
+                    """USE THESE SETTINGS from the sample platter: select that backend with those values."""
+                    _backend[0] = backend
+                    _build_picker()
+                    _rebuild_params((p1, p2))
+                    _save_soon()
+
+                _build_picker()
+                _rebuild_params((_param1[0], _param2[0]) if isinstance(resume, dict) else None)
 
                 with ui.stepper_navigation():
                     ui.button("BACK", on_click=stepper.previous).props("flat color=grey")
