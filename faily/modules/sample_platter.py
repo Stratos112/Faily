@@ -755,3 +755,93 @@ def recipe(cfg: dict, base: dict | None, rec: dict, base_label: str = "the base 
     if warnings:
         steps[0]["warnings"] = warnings
     return steps
+
+
+# ── the setups as a tree (the palette's clusters and the nested list) ────────
+# backend -> its grid setups -> the refinements of a setup (origin "refine:<parent id>") -> ...
+# The view (which setup each backend's cluster is centred on, what's hidden) is saved in the
+# state under "view" so the palette reopens as it was left.
+
+def parent_id(cfg: dict) -> str | None:
+    """The setup this one was refined from, or None for a grid setup (child of its backend)."""
+    o = cfg.get("origin") or ""
+    return o.split(":", 1)[1] if o.startswith("refine:") else None
+
+
+def children_of(state: dict, backend: str, node: str | None) -> list[dict]:
+    """The setups directly under `node` (None = the backend itself), in platter order."""
+    return [c for c in state.get("configs", []) if c["backend"] == backend and parent_id(c) == node]
+
+
+def lineage(state: dict, cfg_id: str) -> list[str]:
+    """Ids from the grid setup down to cfg_id."""
+    by_id = {c["id"]: c for c in state.get("configs", [])}
+    out, cur = [], by_id.get(cfg_id)
+    while cur is not None and cur["id"] not in out:
+        out.insert(0, cur["id"])
+        cur = by_id.get(parent_id(cur) or "")
+    return out
+
+
+def backends_in(state: dict) -> list[str]:
+    return list(dict.fromkeys(c["backend"] for c in state.get("configs", [])))
+
+
+def backend_average(state: dict, backend: str) -> dict:
+    """The mean of each fit part over a backend's finished setups (and how many), for its centre bowl."""
+    done = [c for c in state.get("configs", []) if c["backend"] == backend and c.get("status") == "done"]
+    out: dict = {"n": len(done)}
+    for k in list(FIT_WEIGHTS) + ["overall"]:
+        vals = [c["fit"][k] for c in done if (c.get("fit") or {}).get(k) is not None]
+        out[k] = round(float(np.mean(vals)), 1) if vals else None
+    return out
+
+
+def view(state: dict) -> dict:
+    v = state.setdefault("view", {})
+    v.setdefault("focus", {})
+    v.setdefault("hidden", [])
+    return v
+
+
+def focus_of(state: dict, backend: str) -> str | None:
+    """The setup a backend's cluster is centred on (None = the backend's average)."""
+    f = view(state)["focus"].get(backend)
+    return f if any(c["id"] == f for c in state.get("configs", [])) else None
+
+
+def set_focus(state: dict, backend: str, node: str | None) -> None:
+    view(state)["focus"][backend] = node
+
+
+def is_visible(state: dict, node_id: str) -> bool:
+    return node_id not in view(state)["hidden"]
+
+
+def set_visible(state: dict, node_id: str, on: bool) -> None:
+    """Show / hide a setup (or a whole backend, by its name). Showing a setup that isn't on the
+    cluster's current level moves the cluster to that level, so it actually appears; hiding the
+    setup a cluster is centred on steps the cluster out one level."""
+    hidden = view(state)["hidden"]
+    if on:
+        if node_id in hidden:
+            hidden.remove(node_id)
+        cfg = next((c for c in state.get("configs", []) if c["id"] == node_id), None)
+        if cfg is not None:
+            if cfg["backend"] in hidden:
+                hidden.remove(cfg["backend"])
+            if focus_of(state, cfg["backend"]) != parent_id(cfg) and focus_of(state, cfg["backend"]) != cfg["id"]:
+                set_focus(state, cfg["backend"], parent_id(cfg))
+    else:
+        if node_id not in hidden:
+            hidden.append(node_id)
+        cfg = next((c for c in state.get("configs", []) if c["id"] == node_id), None)
+        if cfg is not None and focus_of(state, cfg["backend"]) == node_id:
+            set_focus(state, cfg["backend"], parent_id(cfg))
+
+
+def cluster(state: dict, backend: str) -> tuple[dict | None, list[dict]]:
+    """What a backend's cluster shows: (centre setup or None for the backend average, the visible children)."""
+    f = focus_of(state, backend)
+    centre = next((c for c in state.get("configs", []) if c["id"] == f), None)
+    return centre, [c for c in children_of(state, backend, f) if is_visible(state, c["id"])]

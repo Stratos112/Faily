@@ -3399,7 +3399,17 @@ class TestHubUi(Sandboxed):
         from nicegui.events import GenericEventArguments
         dabs = [e for e in client.elements.values() if isinstance(e, ui.column) and "cursor-pointer" in e.classes
                 and "absolute" in e.classes]
+        self.assertEqual(len(dabs), 3)                           # the setup, its backend's average bowl, the base voice
+        self.assertIn("Chatterbox · average of 1", texts)
+        self.assertIn("SETUPS", texts)                             # the nested list on the left
+        # unticking the setup in the list takes its bowl off the palette (the average bowl stays)
+        boxes = [e for e in client.elements.values() if isinstance(e, ui.checkbox) and e.props.get("size") == "xs"]
+        self.assertEqual(len(boxes), 2)                            # the backend + its one setup
+        boxes[1].value = False
+        dabs = [e for e in client.elements.values() if isinstance(e, ui.column) and "cursor-pointer" in e.classes
+                and "absolute" in e.classes]
         self.assertEqual(len(dabs), 2)
+        self.assertFalse(SP.is_visible(SP.load_state("alice"), cfg["id"]))   # remembered with the platter
         base_dab = next(d for d in dabs if any(getattr(c, "text", "") == "BASE · Amy" for c in d.descendants()))
         from nicegui.events import handle_event
         for l in list(base_dab._event_listeners.values()):       # the click redraws the palette
@@ -4180,6 +4190,63 @@ class TestSamplePlatter(Sandboxed):
         self.assertNotIn("Consonants", text)                     # clear clips: no pronunciation warning
         self.assertEqual([x["score"] for x in out], sorted(x["score"] for x in out))
         self.assertEqual(self.SP.inherits(t, self.SP.fit({**t, "cer": 3.0}, t, 3, 3), t), [])
+
+    def _tree_state(self):
+        st = self.SP.new_state("alice", "quick", self.SP.grid_configs("quick", ["chatterbox", "xtts_v2"]), [])
+        a = st["configs"][0]
+        kids = self.SP.refine_configs(a, {c["id"] for c in st["configs"]})
+        st["configs"] += kids
+        grandkids = self.SP.refine_configs(kids[0], {c["id"] for c in st["configs"]})
+        st["configs"] += grandkids
+        for i, c in enumerate(st["configs"]):
+            c.update(status="done", fit={k: 50.0 + i for k in list(self.SP.FIT_WEIGHTS) + ["overall"]})
+        return st, a, kids, grandkids
+
+    def test_setups_form_a_tree_under_their_backend(self):
+        st, a, kids, grandkids = self._tree_state()
+        grid_ch = [c["id"] for c in self.SP.children_of(st, "chatterbox", None)]
+        self.assertEqual(grid_ch, [c["id"] for c in self.SP.grid_configs("quick", ["chatterbox"])])
+        self.assertEqual([c["id"] for c in self.SP.children_of(st, "chatterbox", a["id"])], [k["id"] for k in kids])
+        self.assertEqual(self.SP.lineage(st, grandkids[0]["id"]), [a["id"], kids[0]["id"], grandkids[0]["id"]])
+        self.assertEqual(self.SP.backends_in(st), ["chatterbox", "xtts_v2"])
+        avg = self.SP.backend_average(st, "xtts_v2")
+        xs = [c["fit"]["overall"] for c in st["configs"] if c["backend"] == "xtts_v2"]
+        self.assertEqual(avg["n"], len(xs))
+        self.assertAlmostEqual(avg["overall"], sum(xs) / len(xs), places=1)
+
+    def test_cluster_centres_on_a_refined_setup_and_steps_out(self):
+        st, a, kids, grandkids = self._tree_state()
+        centre, shown = self.SP.cluster(st, "chatterbox")
+        self.assertIsNone(centre)                                         # the backend average
+        self.assertEqual(len(shown), len(self.SP.grid_configs("quick", ["chatterbox"])))
+        self.SP.set_focus(st, "chatterbox", a["id"])                     # what REFINE does
+        centre, shown = self.SP.cluster(st, "chatterbox")
+        self.assertEqual(centre["id"], a["id"])
+        self.assertEqual([c["id"] for c in shown], [k["id"] for k in kids])
+        self.SP.set_visible(st, kids[1]["id"], False)                     # untick a child: it leaves the palette
+        self.assertNotIn(kids[1]["id"], [c["id"] for c in self.SP.cluster(st, "chatterbox")[1]])
+        self.SP.set_visible(st, grandkids[0]["id"], True)                 # tick one from a deeper level: the cluster moves there
+        self.assertEqual(self.SP.focus_of(st, "chatterbox"), kids[0]["id"])
+        self.SP.set_visible(st, kids[0]["id"], False)                     # untick the centre: step out a level
+        self.assertEqual(self.SP.focus_of(st, "chatterbox"), a["id"])
+        self.SP.set_visible(st, "xtts_v2", False)                         # a whole backend
+        self.assertFalse(self.SP.is_visible(st, "xtts_v2"))
+        self.SP.set_visible(st, st["configs"][3]["id"] if st["configs"][3]["backend"] == "xtts_v2" else
+                            next(c["id"] for c in st["configs"] if c["backend"] == "xtts_v2"), True)
+        self.assertTrue(self.SP.is_visible(st, "xtts_v2"))                # ticking one of its setups brings it back
+        self.SP.set_focus(st, "chatterbox", "gone~1~1")                   # a stale focus falls back to the average
+        self.assertIsNone(self.SP.cluster(st, "chatterbox")[0])
+
+    def test_cluster_geometry(self):
+        from faily.ui import platter_palette as PP
+        for k in range(0, 5):
+            centres, base = PP.cluster_layout(k)
+            self.assertEqual(len(centres), k)
+            for x, y in centres + [base]:
+                self.assertTrue(0 < x < 100 and 0 < y < 100)
+        two = PP.ring_around(50, 50, 2, 10)
+        self.assertAlmostEqual(two[0][1], two[1][1])                      # two children sit side by side
+        self.assertEqual(len(PP.ring_around(50, 50, 5, 10)), 5)
 
     def test_state_roundtrip_and_ranking(self):
         make_char("alice", refs=1)

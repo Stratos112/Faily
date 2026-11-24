@@ -114,3 +114,42 @@ def palette_svg() -> str:
         f'<ellipse cx="{hx:.1f}" cy="{hy:.1f}" rx="6.5" ry="6" fill="{SURFACE}" stroke="#2c251b" stroke-width="0.6"/>'
         '</svg>'
     )
+
+
+# ── clusters: one per backend ────────────────────────────────────────────────
+ASPECT = 1.2                       # the palette box is 1.2 x as wide as it is tall
+
+# (cluster centres..., base voice) in % of the palette box, by how many backends are shown;
+# kept clear of the thumb hole (lower left)
+_LAYOUTS = {
+    0: ([], (50.0, 50.0)),
+    1: ([(54.0, 46.0)], (22.0, 30.0)),
+    2: ([(30.0, 38.0), (70.0, 42.0)], (55.0, 80.0)),
+    3: ([(27.0, 30.0), (73.0, 30.0), (71.0, 73.0)], (47.0, 58.0)),
+}
+
+
+def cluster_layout(k: int) -> tuple[list[tuple[float, float]], tuple[float, float]]:
+    """Centres for k backend clusters and the spot for the base voice's bowl."""
+    if k in _LAYOUTS:
+        return _LAYOUTS[k]
+    pts = ring_positions(k, rx=30.0, ry=28.0)          # more backends than layouts: just a ring
+    return pts, (50.0, 50.0)
+
+
+def ring_around(cx: float, cy: float, n: int, radius: float) -> list[tuple[float, float]]:
+    """n child positions evenly around (cx, cy); radius in % of the palette's WIDTH (made round
+    on screen by correcting for the box's aspect). An odd count starts at 12 o'clock; an even one is
+    turned half a step, so two children sit left and right instead of stacking into a neighbour."""
+    out = []
+    start = -90 + (180 / n if n and n % 2 == 0 else 0)
+    for i in range(n):
+        a = math.radians(start + 360 * i / max(n, 1))
+        out.append((cx + radius * math.cos(a), cy + radius * ASPECT * math.sin(a)))
+    return out
+
+
+def ring_radius(k: int, n: int) -> float:
+    """How far children sit from their centre: roomier with fewer clusters, wider with more children."""
+    base = {1: 21.0, 2: 15.0, 3: 13.0}.get(k, 11.0)
+    return base + max(0, n - 5) * 1.2

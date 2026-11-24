@@ -112,11 +112,13 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
         finish_box = ui.row()
     bar = ui.linear_progress(value=0, show_value=False).props("color=amber track-color=grey-10")
     target_box = ui.row().classes("w-full gap-3 items-stretch")
-    with ui.row().classes("w-full gap-5 items-start flex-nowrap"):
+    with ui.row().classes("w-full gap-4 items-start flex-nowrap"):
+        tree_box = ui.column().classes("w-[300px] shrink-0 gap-0 rounded-lg border border-[#262626] bg-[#111] p-3 "
+                                       "overflow-y-auto").style("max-height: 78vh;")
         with ui.column().classes("gap-2 flex-[3] min-w-0 items-center"):
             palette_box = ui.element("div").classes("relative w-full max-w-[860px]").style("aspect-ratio: 1.2 / 1;")
             legend_box = ui.column().classes("w-full max-w-[860px] gap-1")
-        detail_box = ui.column().classes("flex-[2] min-w-[380px] gap-2 rounded-lg border border-[#262626] bg-[#111] p-4")
+        detail_box = ui.column().classes("flex-[2] min-w-[360px] gap-2 rounded-lg border border-[#262626] bg-[#111] p-4")
     lines_lbl = ui.label("").classes("text-[#666] font-mono text-[10px] leading-snug")
 
     # ── choice cards ─────────────────────────────────────────────────────────
@@ -194,57 +196,132 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
                 ui.label("Too " + " and ".join(why) + " to teach a model directly — the zero-shot clips have to.").classes(
                     "text-amber-400 font-mono text-[10px]")
 
-    # ── the palette ──────────────────────────────────────────────────────────
-    def _ordered() -> list[dict]:
-        """Grouped by backend (in platter order), best first within each — neighbours on the ring are related."""
-        cfgs = state.get("configs") or []
-        order = list(dict.fromkeys(c["backend"] for c in cfgs))
-        return sorted(cfgs, key=lambda c: (order.index(c["backend"]), c.get("status") != "done",
-                                           -((c.get("fit") or {}).get("overall") or 0)))
+    # ── the palette: one cluster per backend ─────────────────────────────────
+    def _ranks() -> dict:
+        return {c["id"]: i for i, c in enumerate(SP.ranked(state), 1) if c.get("status") == "done"}
 
     def _best_id() -> str | None:
         r = SP.ranked(state)
         return r[0]["id"] if r and r[0].get("status") == "done" else None
 
+    def _on_palette(cid: str) -> bool:
+        cfg = next((c for c in state.get("configs", []) if c["id"] == cid), None)
+        if cfg is None or not SP.is_visible(state, cfg["backend"]):
+            return False
+        centre, kids = SP.cluster(state, cfg["backend"])
+        return (centre is not None and centre["id"] == cid) or any(k["id"] == cid for k in kids)
+
+    def _save_view():
+        try:
+            SP.save_state(char_name, state)
+        except OSError:
+            pass
+
     def _render_palette():
         palette_box.clear()
-        cfgs = _ordered()
-        ranks = {c["id"]: i for i, c in enumerate(SP.ranked(state), 1) if c.get("status") == "done"}
-        n = len(cfgs)
-        size = max(70, min(116, int(132 - 3.2 * n)))
+        ranks = _ranks()
+        shown = [b for b in SP.backends_in(state) if SP.is_visible(state, b)]
+        centres, base_pt = PP.cluster_layout(len(shown))
         with palette_box:
             ui.html(PP.palette_svg(), sanitize=False).classes("absolute inset-0 w-full h-full")
-            if not cfgs:
+            if not state.get("configs"):
                 ui.label("No platter yet — choose what to sample above.").classes(
                     "absolute font-mono text-[12px] text-[#777]").style("left:50%;top:50%;transform:translate(-50%,-50%);")
-            for (x, y), c in zip(PP.ring_positions(n), cfgs):
-                _dab(c, x, y, size, ranks.get(c["id"]))
+            for b, (cx, cy) in zip(shown, centres):
+                centre, kids = SP.cluster(state, b)
+                n = len(kids)
+                kid_px = max(54, min(78, 96 - 4 * n - 6 * len(shown)))
+                for (x, y), c in zip(PP.ring_around(cx, cy, n, PP.ring_radius(len(shown), n)), kids):
+                    _dab(c, x, y, kid_px, ranks.get(c["id"]), label=_settings_text(c))
+                if centre is None:
+                    avg = SP.backend_average(state, b)
+                    _dab({"id": f"avg:{b}", "fit": avg, "status": "done" if avg["n"] else "pending"}, cx, cy,
+                         kid_px + 22, None, label=f"{BACKENDS[b]['label']} · average of {avg['n']}", centre=True)
+                else:
+                    _dab(centre, cx, cy, kid_px + 22, ranks.get(centre["id"]),
+                         label=f"{BACKENDS[b]['label']} · {_settings_text(centre)}", centre=True,
+                         up=lambda b=b, c=centre: _step_out(b, c))
             base = state.get("base")
             if base and base.get("status") == "done":
-                _dab({"id": "base", "label": f"BASE · {base['label']}", "fit": base.get("fit") or {}, "status": "done"},
-                     50, 50, int(size * 0.85), None, base=True)
+                _dab({"id": "base", "fit": base.get("fit") or {}, "status": "done"}, *base_pt, 64, None,
+                     label=f"BASE · {base['label']}", base=True)
 
-    def _dab(c: dict, x: float, y: float, size: int, rank: int | None, base: bool = False):
+    def _dab(c: dict, x: float, y: float, size: int, rank: int | None, *, label: str = "",
+             centre: bool = False, base: bool = False, up=None):
         done = c.get("status") == "done"
         sel = _selected[0] == c["id"]
         pending = None if done else {"running": "sampling…", "error": "failed"}.get(c.get("status"), "waiting")
         with ui.column().classes("absolute items-center gap-0 cursor-pointer select-none").style(
-                f"left:{x:.2f}%;top:{y:.2f}%;transform:translate(-50%,-46%);width:{size + 40}px;").on(
-                "click", lambda cid=c["id"]: _select(cid)) as dab:
-            ring = ("box-shadow:0 0 0 2px #f0efec, 0 0 18px rgba(240,239,236,0.25);" if sel else "")
+                f"left:{x:.2f}%;top:{y:.2f}%;transform:translate(-50%,-{size / 2 + 2:.0f}px);width:{size + 56}px;"
+                + ("z-index:2;" if centre else "")).on("click", lambda cid=c["id"]: _select(cid)) as dab:
+            ring = ("box-shadow:0 0 0 2px #f0efec, 0 0 18px rgba(240,239,236,0.25);" if sel else
+                    "box-shadow:0 0 0 1px #3a3328;" if centre else "")
             ui.html(PP.rose_svg(c.get("fit") or {}, size, pending=pending, dashed=base), sanitize=False).classes(
                 "rounded-full").style(f"line-height:0;{ring}")
-            if base:
-                ui.label(c["label"]).classes("text-[#9a99c8] font-mono text-[10px] mt-1 text-center")
-                ui.label("what locking keeps").classes("text-[#666] font-mono text-[9px] text-center")
-            else:
-                ui.label(BACKENDS[c["backend"]]["label"]).classes("text-[#ddd] font-mono text-[10px] mt-1 text-center")
-                ui.label(_settings_text(c)).classes("text-[#999] font-mono text-[10px] text-center leading-tight")
-        if rank:
-            with dab:
+            ui.label(label).classes(("text-[#ddd] text-[11px]" if centre else "text-[#aaa] text-[10px]")
+                                    + " font-mono mt-1 text-center leading-tight")
+        with dab:
+            if rank:
                 ui.label(f"#{rank}").classes(
                     "absolute font-mono text-[10px] font-bold px-1 rounded "
-                    + ("bg-amber-500 text-black" if rank == 1 else "bg-[#222] text-[#bbb]")).style("top:0;left:14px;")
+                    + ("bg-amber-500 text-black" if rank == 1 else "bg-[#222] text-[#bbb]")).style("top:0;left:22px;")
+            if up:
+                ui.button(icon="arrow_upward", on_click=up).props("round dense size=xs color=grey-8").style(
+                    "position:absolute;top:-4px;right:20px;").tooltip("Step out — back to the level above")
+
+    def _render_tree():
+        tree_box.clear()
+        ranks = _ranks()
+        best = _best_id()
+        with tree_box:
+            ui.label("SETUPS").classes(_LBL + " mb-1")
+            if not state.get("configs"):
+                ui.label("Nothing sampled yet.").classes(_DIM)
+            ui.label("Ticked = on the palette. Click a name for its details.").classes("text-[#555] font-mono text-[9px] mb-2")
+            for b in SP.backends_in(state):
+                avg = SP.backend_average(state, b)
+                with ui.row().classes("w-full items-center gap-1 flex-nowrap mt-2"):
+                    ui.checkbox(value=SP.is_visible(state, b),
+                                on_change=lambda e, b=b: _toggle(b, e.value)).props("dense size=xs color=amber")
+                    ui.label(BACKENDS[b]["label"]).classes(
+                        "text-white font-mono text-[12px] flex-grow cursor-pointer").on(
+                        "click", lambda b=b: _select(f"avg:{b}"))
+                    ui.label("–" if avg["overall"] is None else f"avg {avg['overall']:.0f}").classes("text-[#999] font-mono text-[10px]")
+                _tree_level(b, None, 1, ranks, best)
+
+    def _tree_level(backend: str, node: str | None, depth: int, ranks: dict, best: str | None):
+        focus = SP.focus_of(state, backend)
+        kids = SP.children_of(state, backend, node)
+        kids.sort(key=lambda c: (c.get("status") != "done", -((c.get("fit") or {}).get("overall") or 0)))
+        for c in kids:
+            sel = _selected[0] == c["id"]
+            with ui.row().classes("w-full items-center gap-1 flex-nowrap rounded "
+                                  + ("bg-[#1f1f1f]" if sel else "hover:bg-[#161616]")).style(f"padding-left:{depth * 14}px;"):
+                ui.checkbox(value=_on_palette(c["id"]),
+                            on_change=lambda e, cid=c["id"]: _toggle(cid, e.value)).props("dense size=xs color=amber")
+                ui.label(("◎ " if focus == c["id"] else "") + _settings_text(c)).classes(
+                    "text-[#ccc] font-mono text-[10px] flex-grow cursor-pointer truncate").on(
+                    "click", lambda cid=c["id"]: _select(cid)).tooltip(
+                    "◎ = this backend's cluster is centred here" if focus == c["id"] else c["label"])
+                if c.get("status") == "done":
+                    if c["id"] == best:
+                        ui.label("#1").classes("bg-amber-500 text-black font-mono text-[9px] font-bold px-1 rounded")
+                    ui.label(f"{c['fit'].get('overall', 0):.0f}").classes("text-[#f0efec] font-mono text-[10px] w-6 text-right")
+                else:
+                    ui.label({"running": "…", "error": "✕"}.get(c.get("status"), "·")).classes("text-[#777] font-mono text-[10px]")
+            _tree_level(backend, c["id"], depth + 1, ranks, best)
+
+    def _toggle(node_id: str, on: bool):
+        SP.set_visible(state, node_id, bool(on))
+        _save_view()
+        _render_palette()
+        _render_tree()
+
+    def _step_out(backend: str, centre: dict):
+        SP.set_focus(state, backend, SP.parent_id(centre))
+        _save_view()
+        _render_palette()
+        _render_tree()
 
     def _render_legend():
         legend_box.clear()
@@ -305,6 +382,18 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
                          "keeps the base voice's version of it.").classes(_DIM + " leading-snug")
                 _bars(base.get("fit") or {}, base.get("summary") or {})
                 _play_buttons(base.get("clips") or [])
+                return
+            if sid and sid.startswith("avg:"):
+                b = sid[4:]
+                avg = SP.backend_average(state, b)
+                ui.label(BACKENDS[b]["label"]).classes("text-white font-mono text-[15px]")
+                ui.label(f"Average of its {avg['n']} sampled setup{'s' if avg['n'] != 1 else ''} — click one of the bowls "
+                         "around it for a single setup, its clips and how to train on it.").classes(_DIM + " leading-snug")
+                with ui.row().classes("items-end gap-2"):
+                    ui.label("–" if avg["overall"] is None else f"{avg['overall']:.0f}").classes(
+                        "text-[#f0efec] font-mono text-[28px] font-bold leading-none")
+                    ui.label("average overall fit").classes("text-[#777] font-mono text-[9px]")
+                _bars(avg, {})
                 return
             c = next((x for x in state.get("configs") or [] if x["id"] == sid), None)
             if c is None:
@@ -384,11 +473,13 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
     def _select(cid: str):
         _selected[0] = cid
         _render_palette()
+        _render_tree()
         _render_detail()
 
     def _render():
-        if _selected[0] is None or (_selected[0] != "base" and not any(
-                c["id"] == _selected[0] for c in state.get("configs") or [])):
+        sel = _selected[0]
+        if sel is None or (sel != "base" and not (sel.startswith("avg:") and sel[4:] in SP.backends_in(state))
+                           and not any(c["id"] == sel for c in state.get("configs") or [])):
             _selected[0] = _best_id()
         lines = state.get("lines") or []
         lines_lbl.set_text("Lines every setup speaks — " + " · ".join(
@@ -398,6 +489,7 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
             with finish_box:
                 ui.button("FINISH THE UNSAMPLED SETUPS", on_click=lambda: _launch()).props("flat dense color=amber size=sm")
         _render_palette()
+        _render_tree()
         _render_legend()
         _render_detail()
 
@@ -482,9 +574,18 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
             return
         new = SP.refine_configs(cfg, {c["id"] for c in state.get("configs", [])})
         if not new:
-            ui.notify("Its neighbours are already on the palette", type="info")
+            if SP.children_of(state, cfg["backend"], cfg["id"]):            # refined before: just centre on it
+                SP.set_focus(state, cfg["backend"], cfg["id"])
+                _selected[0] = cfg["id"]
+                _save_view()
+                _render()
+            else:
+                ui.notify("Its neighbours are already on the palette (sampled from another setup)", type="info")
             return
         state["configs"].extend(new)
+        SP.set_focus(state, cfg["backend"], cfg["id"])      # the refined setup becomes its cluster's centre
+        SP.set_visible(state, cfg["id"], True)
+        _selected[0] = cfg["id"]
         SP.save_state(char_name, state)
         ui.notify(f"Sampling {len(new)} setups around {cfg['label']}", timeout=3000)
         _launch()
