@@ -201,9 +201,10 @@ def open_inflation_dialog(char_name: str, on_committed: Callable[[], None], pres
         _started[0] = True
         _phase[0] = "review"
 
-    with host, ui.dialog().props("persistent").classes("w-full max-w-5xl") as dlg, ui.card().classes(
+    # wider than the other dialogs: the sample platter's palette + detail panel need the room
+    with host, ui.dialog().props("persistent").classes("w-full") as dlg, ui.card().classes(
         "bg-[#0d0d0d] border border-[#252525] w-full gap-3 p-5"
-    ):
+    ).style("width: min(96vw, 1680px); max-width: none;"):
         with ui.row().classes("w-full items-center gap-2"):
             ui.label(f"DATA INFLATION — {char_name}").classes(
                 "text-white font-mono text-xs tracking-widest flex-grow"

@@ -1,12 +1,15 @@
 """Sample platter panel — the Data Inflation wizard's first step.
 
-Samples a grid of zero-shot setups (modules/sample_platter.py) on the same few lines, scores
-each against the character's real recordings, and lists them best-first. For each setup it
-says what a Piper model trained on those clips would inherit, which source should teach each
-lockable part of the model (these clips / the base voice / the recordings), and a staged
-training recipe built from that. USE THESE SETTINGS loads the setup into the wizard and moves
-on; REFINE samples the settings around a setup. A run keeps going if the wizard is minimized
-or closed; the last platter is saved and shows again next time.
+Samples a grid of zero-shot setups (modules/sample_platter.py) on the same few lines and scores
+each against the character's real recordings. Layout:
+  * two choice blocks — 1 WHAT TO SAMPLE (a card per backend) and 2 HOW THOROUGH (QUICK / BROAD) —
+    folded under NEW PLATTER once a platter exists;
+  * the palette: every setup is a paint dab around a painter's palette, drawn as a weighted
+    radial glyph (ui/platter_palette.py — slice angle = how much a part counts, fill = its score,
+    filled share = the overall fit); the base voice sits in the middle;
+  * a detail panel for the selected dab: exact score bars, its clips, USE THESE SETTINGS / REFINE,
+    and the strategy (what a model trained on it would inherit, who should teach each part, a recipe).
+A run keeps going if the wizard is minimized or closed; the last platter is saved and shows again.
 """
 from __future__ import annotations
 
@@ -18,17 +21,19 @@ from faily.core.characters import CHARACTERS_DIR
 from faily.modules import sample_platter as SP
 from faily.modules.inflation import load_script_bank
 from faily.modules.vc import BACKENDS
+from faily.ui import platter_palette as PP
 from faily.ui.components import bind_play, output_url, show_error
 
-_LBL = "text-[#444] font-mono text-[10px] tracking-widest"
+_LBL = "text-[#555] font-mono text-[10px] tracking-widest"
+_DIM = "text-[#777] font-mono text-[10px]"
 _RUNS: dict[str, dict] = {}            # char -> {"cancel": [bool], "listeners": set(), "state": dict}  while a run is going
 _ASPECT_LABEL = {"pronunciation": "PRONUNCIATION", "rhythm": "RHYTHM", "timbre": "TIMBRE"}
-
-
-def _tone(v: float | None) -> str:
-    if v is None:
-        return "text-[#444]"
-    return "text-emerald-400" if v >= 75 else "text-amber-400" if v >= 50 else "text-red-400"
+_SHORT = {"EXAGGERATION": "exag", "CFG WEIGHT": "cfg", "TEMPERATURE": "temp", "SPEED": "speed", "STEPS": "steps"}
+_BACKEND_BLURB = {
+    "chatterbox": "Expressive; exaggeration = emotional intensity, CFG = how tightly it follows the voice.",
+    "xtts_v2": "All-rounder; temperature = flat ↔ lively, plus speaking speed.",
+    "f5_tts": "Closest timbre per clip; steps = quality, plus speaking speed. Needs transcripts.",
+}
 
 
 def _fmt_eta(sec: float) -> str:
@@ -36,22 +41,28 @@ def _fmt_eta(sec: float) -> str:
     return f"~{m} min" if m >= 1 else "<1 min"
 
 
+def _settings_text(cfg: dict) -> str:
+    spec = BACKENDS[cfg["backend"]]
+    def one(p, v):
+        name = _SHORT.get(p["label"], p["label"].lower()[:5])
+        return f"{name} {int(v) if p['step'] >= 1 else f'{v:g}'}"
+    return f"{one(spec['param1'], cfg['p1'])} · {one(spec['param2'], cfg['p2'])}"
+
+
 def _raw(part: str, s: dict, t: dict, f: dict) -> str:
-    """What a part's score came from, for its tooltip: this setup's value vs. the recordings'."""
+    """What a part's score came from: this setup's value vs. the recordings'."""
     def pair(key, unit, fmt="{:.1f}"):
         a, b = s.get(key), t.get(key)
-        fa = fmt.format(a) if a is not None else "?"
-        fb = fmt.format(b) if b is not None else "?"
-        return f"{fa} {unit} (recordings {fb} {unit})"
+        return f"{fmt.format(a) if a is not None else '?'} {unit} (recordings {fmt.format(b) if b is not None else '?'})"
     return {
         "clarity": f"{s.get('cer', '?')}% character errors (recordings {t.get('cer', '?')}% — shown, not a target)",
         "match": f"spectrum match {f.get('voice_match', '?')}% (recordings vs themselves {t.get('match_ceiling', '?')}%)",
-        "melody": "pitch range " + pair("pitch_range", "semitones"),
+        "melody": "pitch range " + pair("pitch_range", "st"),
         "sibilance": "s-sounds " + pair("sib", "dB under the vowels"),
         "pitch": "median pitch " + pair("pitch", "Hz", "{:.0f}"),
         "pace": pair("wps", "words/s", "{:.2f}"),
         "creak": "creak " + pair("creak", "% of voiced frames"),
-        "reliability": "clips usable as training data (hover a clip for what went wrong with it)",
+        "reliability": "clips usable as training data",
     }.get(part, "")
 
 
@@ -69,57 +80,196 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
     backends = SP.available_backends(has_transcripts)
     _size = [state.get("size") or "quick"]
     _picked = {b: [True] for b in backends}
-    _sort = ["overall"]
+    _selected: list[str | None] = [None]          # a config id, or "base"
 
     ui.label(
-        "Each setup speaks the same few lines in this character's voice and is scored against the "
-        "character's REAL recordings. One clip can sound fine and still train a flat, hissy or mumbly "
-        "voice — a model learns the habits shared by hundreds of clips — so each setup also says what a "
-        "model trained on it would inherit, and how to train around that. Sample QUICK, REFINE around the "
-        "best, then USE it."
-    ).classes("text-[#666] font-mono text-[10px] leading-snug")
+        "Each setup speaks the same few lines in this character's voice and is scored against the character's "
+        "REAL recordings. One clip can sound fine and still train a flat, hissy or mumbly voice — a model learns "
+        "the habits shared by hundreds of clips — so each setup also says what a model trained on it would inherit."
+    ).classes("text-[#777] font-mono text-[11px] leading-snug")
 
-    with ui.row().classes("w-full items-center gap-4 flex-wrap"):
-        size_toggle = ui.toggle({k: v["label"] for k, v in SP.SIZES.items()}, value=_size[0]).props(
-            "dense no-caps unelevated toggle-color=amber text-color=grey-6")
-        for b in backends:
-            ui.checkbox(BACKENDS[b]["label"], value=True,
-                        on_change=lambda e, b=b: (_picked[b].__setitem__(0, bool(e.value)), _update_eta())
-                        ).props("dense color=amber").classes("text-[#888] font-mono text-[10px]")
-        eta_lbl = ui.label("").classes("text-[#666] font-mono text-[10px] flex-grow")
-        start_btn = ui.button("SAMPLE", icon="restaurant", on_click=lambda: _start()).props(
-            "color=amber unelevated dense").classes("font-mono tracking-widest")
+    # ── 1 · what to sample   2 · how thorough ───────────────────────────────
+    setup_exp = ui.expansion(value=not state).props("dense").classes(
+        "w-full rounded-lg border border-[#262626] bg-[#111]")
+    with setup_exp.add_slot("header"):
+        ui.label("NEW PLATTER — choose what to sample").classes("text-[#bbb] font-mono text-[11px] tracking-widest")
+    with setup_exp:
+        with ui.row().classes("w-full gap-6 flex-wrap items-stretch p-2"):
+            with ui.column().classes("gap-2 flex-[3] min-w-[420px]"):
+                ui.label("1 · WHAT TO SAMPLE").classes("text-amber-400 font-mono text-[11px] tracking-widest")
+                backend_row = ui.row().classes("w-full gap-3 flex-wrap items-stretch")
+            with ui.column().classes("gap-2 flex-[2] min-w-[320px]"):
+                ui.label("2 · HOW THOROUGH").classes("text-amber-400 font-mono text-[11px] tracking-widest")
+                size_row = ui.row().classes("w-full gap-3 flex-nowrap items-stretch")
+        with ui.row().classes("w-full items-center gap-3 px-2 pb-2"):
+            start_btn = ui.button("SAMPLE THESE", icon="palette", on_click=lambda: _start()).props(
+                "color=amber unelevated").classes("font-mono tracking-widest")
+            eta_lbl = ui.label("").classes("text-[#999] font-mono text-[11px]")
+
+    with ui.row().classes("w-full items-center gap-3"):
         stop_btn = ui.button("STOP", on_click=lambda: _stop()).props("flat dense color=negative")
-    status_lbl = ui.label("").classes("text-[#888] font-mono text-[10px]")
+        status_lbl = ui.label("").classes("text-[#999] font-mono text-[11px] flex-grow")
+        finish_box = ui.row()
     bar = ui.linear_progress(value=0, show_value=False).props("color=amber track-color=grey-10")
-    finish_box = ui.row().classes("w-full")
-    target_box = ui.column().classes("w-full gap-1")
-    with ui.row().classes("w-full items-center gap-2"):
-        ui.label("SORT BY").classes(_LBL)
-        ui.select({"overall": "OVERALL", **SP.FIT_LABELS}, value="overall",
-                  on_change=lambda e: (_sort.__setitem__(0, e.value), _render())).props(
-            "dense outlined dark options-dense").classes("w-40 font-mono text-[10px]")
-        lines_lbl = ui.label("").classes("text-[#555] font-mono text-[10px] flex-grow")
-    rows = ui.column().classes("w-full gap-2 flex-nowrap overflow-y-auto pr-1").style("max-height:52vh")
+    target_box = ui.row().classes("w-full gap-3 items-stretch")
+    with ui.row().classes("w-full gap-5 items-start flex-nowrap"):
+        with ui.column().classes("gap-2 flex-[3] min-w-0 items-center"):
+            palette_box = ui.element("div").classes("relative w-full max-w-[860px]").style("aspect-ratio: 1.2 / 1;")
+            legend_box = ui.column().classes("w-full max-w-[860px] gap-1")
+        detail_box = ui.column().classes("flex-[2] min-w-[380px] gap-2 rounded-lg border border-[#262626] bg-[#111] p-4")
+    lines_lbl = ui.label("").classes("text-[#666] font-mono text-[10px] leading-snug")
 
-    # ── rendering ───────────────────────────────────────────────────────────
-    def _update_eta():
-        configs = SP.grid_configs(_size[0], [b for b in backends if _picked[b][0]])
+    # ── choice cards ─────────────────────────────────────────────────────────
+    def _card(selected: bool):
+        return ("cursor-pointer rounded-lg border p-3 gap-1 transition-colors "
+                + ("border-amber-500/70 bg-[#1a1500]" if selected else "border-[#2a2a2a] bg-[#141414] hover:border-[#444]"))
+
+    def _draw_choices():
+        backend_row.clear()
+        with backend_row:
+            for b in backends:
+                on = _picked[b][0]
+                n = len(SP.GRIDS[_size[0]].get(b, []))
+                with ui.column().classes(_card(on) + " w-[210px]").on(
+                        "click", lambda b=b: (_picked[b].__setitem__(0, not _picked[b][0]), _draw_choices())):
+                    with ui.row().classes("items-center gap-2"):
+                        ui.icon("check_box" if on else "check_box_outline_blank", size="18px").classes(
+                            "text-amber-400" if on else "text-[#555]")
+                        ui.label(BACKENDS[b]["label"]).classes("text-white font-mono text-[12px]")
+                    ui.label(_BACKEND_BLURB.get(b, "")).classes("text-[#888] font-mono text-[10px] leading-snug")
+                    ui.label(f"{n} setups").classes("text-[#bbb] font-mono text-[10px] mt-1")
+            if not has_transcripts:
+                with ui.column().classes("rounded-lg border border-[#222] bg-[#101010] p-3 w-[210px] opacity-60"):
+                    ui.label(BACKENDS["f5_tts"]["label"]).classes("text-[#777] font-mono text-[12px]")
+                    ui.label("Unavailable — needs transcribed recordings.").classes("text-[#666] font-mono text-[10px]")
+        size_row.clear()
+        with size_row:
+            chosen = [b for b in backends if _picked[b][0]]
+            for k, v in SP.SIZES.items():
+                cfgs = SP.grid_configs(k, chosen)
+                on = _size[0] == k
+                with ui.column().classes(_card(on) + " flex-1").on(
+                        "click", lambda k=k: (_size.__setitem__(0, k), _draw_choices())):
+                    with ui.row().classes("items-center gap-2"):
+                        ui.icon("radio_button_checked" if on else "radio_button_unchecked", size="18px").classes(
+                            "text-amber-400" if on else "text-[#555]")
+                        ui.label(v["label"]).classes("text-white font-mono text-[12px]")
+                    ui.label(f"{len(cfgs)} setups × {v['lines']} lines").classes("text-[#bbb] font-mono text-[11px]")
+                    ui.label(_fmt_eta(SP.estimate_seconds(cfgs, v["lines"], state))).classes("text-[#888] font-mono text-[10px]")
+                    ui.label("A first look — then REFINE the best." if k == "quick" else
+                             "More settings and lines; steadier scores.").classes("text-[#777] font-mono text-[10px] leading-snug")
+        chosen = [b for b in backends if _picked[b][0]]
+        cfgs = SP.grid_configs(_size[0], chosen)
         n = SP.SIZES[_size[0]]["lines"]
-        eta_lbl.set_text(f"{len(configs)} setups × {n} lines · {_fmt_eta(SP.estimate_seconds(configs, n, state))}")
+        eta_lbl.set_text(f"{len(cfgs)} setups × {n} lines · {_fmt_eta(SP.estimate_seconds(cfgs, n, state))}"
+                         if cfgs else "pick at least one backend")
+        start_btn.set_enabled(bool(cfgs) and char_name not in _RUNS)
 
-    size_toggle.on_value_change(lambda e: (_size.__setitem__(0, e.value), _update_eta()))
+    # ── the recordings / base strip ─────────────────────────────────────────
+    def _render_target():
+        target_box.clear()
+        t = state.get("target") or {}
+        if not t:
+            return
+        rec = state.get("recordings") or {}
+        with target_box, ui.column().classes("flex-1 gap-1 rounded-lg border border-[#1e2a1e] bg-[#0b120b] px-4 py-2"):
+            mins = f" · {rec['minutes']} min" if rec.get("minutes") is not None else ""
+            ui.label(f"THE TARGET — the real recordings ({t.get('n_clips', '?')} clips{mins})").classes(
+                "text-emerald-400 font-mono text-[11px] tracking-widest")
+            with ui.row().classes("gap-5 flex-wrap"):
+                for name, val in (("pitch", f"{t.get('pitch') or '?'} Hz"), ("melody", f"{t.get('pitch_range') or '?'} st range"),
+                                  ("pace", f"{t.get('wps') or '?'} words/s"),
+                                  ("s-sounds", f"{t['sib']} dB" if t.get("sib") is not None else "?"),
+                                  ("creak", f"{t['creak']}%" if t.get("creak") is not None else "?"),
+                                  ("clarity", f"{t['cer']}% errors" if t.get("cer") is not None else "?")):
+                    with ui.column().classes("gap-0"):
+                        ui.label(name).classes("text-[#6a8a6a] font-mono text-[9px] tracking-widest")
+                        ui.label(val).classes("text-[#cfe0cf] font-mono text-[12px]")
+            if rec and not (rec.get("clear") and rec.get("enough")):
+                why = []
+                if not rec.get("clear"):
+                    why.append(f"mumbly ({rec.get('cer')}% errors; clear is ≤{SP.RECORDINGS_CLEAR_CER:.0f}%)")
+                if not rec.get("enough"):
+                    why.append(f"short (under {SP.RECORDINGS_ENOUGH_MIN:.0f} min)")
+                ui.label("Too " + " and ".join(why) + " to teach a model directly — the zero-shot clips have to.").classes(
+                    "text-amber-400 font-mono text-[10px]")
 
+    # ── the palette ──────────────────────────────────────────────────────────
+    def _ordered() -> list[dict]:
+        """Grouped by backend (in platter order), best first within each — neighbours on the ring are related."""
+        cfgs = state.get("configs") or []
+        order = list(dict.fromkeys(c["backend"] for c in cfgs))
+        return sorted(cfgs, key=lambda c: (order.index(c["backend"]), c.get("status") != "done",
+                                           -((c.get("fit") or {}).get("overall") or 0)))
+
+    def _best_id() -> str | None:
+        r = SP.ranked(state)
+        return r[0]["id"] if r and r[0].get("status") == "done" else None
+
+    def _render_palette():
+        palette_box.clear()
+        cfgs = _ordered()
+        ranks = {c["id"]: i for i, c in enumerate(SP.ranked(state), 1) if c.get("status") == "done"}
+        n = len(cfgs)
+        size = max(70, min(116, int(132 - 3.2 * n)))
+        with palette_box:
+            ui.html(PP.palette_svg(), sanitize=False).classes("absolute inset-0 w-full h-full")
+            if not cfgs:
+                ui.label("No platter yet — choose what to sample above.").classes(
+                    "absolute font-mono text-[12px] text-[#777]").style("left:50%;top:50%;transform:translate(-50%,-50%);")
+            for (x, y), c in zip(PP.ring_positions(n), cfgs):
+                _dab(c, x, y, size, ranks.get(c["id"]))
+            base = state.get("base")
+            if base and base.get("status") == "done":
+                _dab({"id": "base", "label": f"BASE · {base['label']}", "fit": base.get("fit") or {}, "status": "done"},
+                     50, 50, int(size * 0.85), None, base=True)
+
+    def _dab(c: dict, x: float, y: float, size: int, rank: int | None, base: bool = False):
+        done = c.get("status") == "done"
+        sel = _selected[0] == c["id"]
+        pending = None if done else {"running": "sampling…", "error": "failed"}.get(c.get("status"), "waiting")
+        with ui.column().classes("absolute items-center gap-0 cursor-pointer select-none").style(
+                f"left:{x:.2f}%;top:{y:.2f}%;transform:translate(-50%,-46%);width:{size + 40}px;").on(
+                "click", lambda cid=c["id"]: _select(cid)) as dab:
+            ring = ("box-shadow:0 0 0 2px #f0efec, 0 0 18px rgba(240,239,236,0.25);" if sel else "")
+            ui.html(PP.rose_svg(c.get("fit") or {}, size, pending=pending, dashed=base), sanitize=False).classes(
+                "rounded-full").style(f"line-height:0;{ring}")
+            if base:
+                ui.label(c["label"]).classes("text-[#9a99c8] font-mono text-[10px] mt-1 text-center")
+                ui.label("what locking keeps").classes("text-[#666] font-mono text-[9px] text-center")
+            else:
+                ui.label(BACKENDS[c["backend"]]["label"]).classes("text-[#ddd] font-mono text-[10px] mt-1 text-center")
+                ui.label(_settings_text(c)).classes("text-[#999] font-mono text-[10px] text-center leading-tight")
+        if rank:
+            with dab:
+                ui.label(f"#{rank}").classes(
+                    "absolute font-mono text-[10px] font-bold px-1 rounded "
+                    + ("bg-amber-500 text-black" if rank == 1 else "bg-[#222] text-[#bbb]")).style("top:0;left:14px;")
+
+    def _render_legend():
+        legend_box.clear()
+        with legend_box:
+            with ui.row().classes("w-full gap-x-4 gap-y-1 flex-wrap justify-center"):
+                for k, w in SP.FIT_WEIGHTS.items():
+                    with ui.row().classes("items-center gap-1").tooltip(SP.FIT_HELP[k]):
+                        ui.element("div").style(f"width:12px;height:12px;border-radius:3px;background:{PP.PART_COLORS[k]};")
+                        ui.label(f"{SP.FIT_LABELS[k].lower()} {round(w * 100)}%").classes("text-[#bbb] font-mono text-[10px]")
+            ui.label("How to read a dab: each slice is one score; its width is how much that score counts toward the "
+                     "overall, and how far it's filled is the score (0-100). The filled share of the ring is the overall "
+                     "fit, shown in the middle. Click a dab for the exact numbers.").classes(
+                "text-[#777] font-mono text-[10px] leading-snug text-center")
+
+    # ── the detail panel ─────────────────────────────────────────────────────
     def _play_buttons(clips: list[dict]):
         lines = state.get("lines") or []
         with ui.row().classes("gap-1 items-center flex-wrap"):
             for cl in clips:
                 if not cl.get("path"):
-                    ui.label(f"{cl['line'] + 1}: failed").classes("text-red-400 font-mono text-[9px]").tooltip(
+                    ui.label(f"line {cl['line'] + 1}: failed").classes("text-red-400 font-mono text-[10px]").tooltip(
                         cl.get("error", ""))
                     continue
                 p = CHARACTERS_DIR / char_name / cl["path"]
-                b = ui.button(f"{cl['line'] + 1}", icon="play_arrow").props("flat dense size=sm color=grey-5 no-caps")
+                b = ui.button(f"line {cl['line'] + 1}", icon="play_arrow").props("outline dense size=sm color=grey-5 no-caps")
                 tip = f"“{lines[cl['line']]['text']}”" if cl["line"] < len(lines) else ""
                 if cl.get("cer") is not None:
                     tip += f" · {cl['cer']}% character errors"
@@ -129,41 +279,65 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
                 if p.exists():
                     bind_play(b, url=output_url(p))
 
-    def _render_target():
-        target_box.clear()
+    def _bars(fit: dict, summary: dict):
         t = state.get("target") or {}
-        if not t:
-            return
-        rec = state.get("recordings") or {}
-        with target_box:
-            with ui.row().classes("w-full items-center gap-3 px-3 py-2 rounded border border-[#1e2a1e] bg-[#0b120b] flex-wrap"):
-                mins = f", {rec['minutes']} min" if rec.get("minutes") is not None else ""
-                ui.label(f"THE RECORDINGS ({t.get('n_clips', '?')} clips{mins})").classes(
-                    "text-emerald-500 font-mono text-[10px] tracking-widest")
-                for txt in (f"pitch {t.get('pitch') or '?'} Hz", f"range {t.get('pitch_range') or '?'} st",
-                            f"{t.get('wps') or '?'} words/s", f"s-sounds {t.get('sib') if t.get('sib') is not None else '?'} dB",
-                            f"creak {t.get('creak') if t.get('creak') is not None else '?'}%",
-                            f"clarity {t.get('cer') if t.get('cer') is not None else '?'}% errors"):
-                    ui.label(txt).classes("text-[#9a9] font-mono text-[10px]")
-                if rec and not (rec.get("clear") and rec.get("enough")):
-                    why = []
-                    if not rec.get("clear"):
-                        why.append(f"mumbly ({rec.get('cer')}% errors; clear is ≤{SP.RECORDINGS_CLEAR_CER:.0f}%)")
-                    if not rec.get("enough"):
-                        why.append(f"short (under {SP.RECORDINGS_ENOUGH_MIN:.0f} min)")
-                    ui.label("→ too " + " and ".join(why) + " to teach a model directly").classes(
-                        "text-amber-500 font-mono text-[10px]")
-            base = state.get("base")
-            if base and base.get("status") == "done":
-                bf = base.get("fit") or {}
-                with ui.row().classes("w-full items-center gap-3 px-3 py-2 rounded border border-[#1e1e2a] bg-[#0b0b12] flex-wrap"):
-                    ui.label(f"BASE VOICE — {base['label']}").classes("text-indigo-300 font-mono text-[10px] tracking-widest")
-                    ui.label("what locking a part keeps").classes("text-[#557] font-mono text-[9px]")
-                    for k in ("clarity", "melody", "pace", "creak"):
-                        v = bf.get(k)
-                        ui.label(f"{SP.FIT_LABELS[k]} {v if v is not None else '–'}").classes(
-                            f"{_tone(v)} font-mono text-[10px]").tooltip(_raw(k, base.get("summary") or {}, t, bf))
-                    _play_buttons(base.get("clips") or [])
+        with ui.grid(columns="14px 92px 1fr 34px").classes("w-full gap-x-2 gap-y-1 items-center"):
+            for k, w in SP.FIT_WEIGHTS.items():
+                v = fit.get(k)
+                ui.element("div").style(f"width:12px;height:12px;border-radius:3px;background:{PP.PART_COLORS[k]};")
+                ui.label(SP.FIT_LABELS[k]).classes("text-[#bbb] font-mono text-[10px]").tooltip(SP.FIT_HELP[k])
+                with ui.element("div").classes("w-full").style(
+                        "height:10px;border-radius:4px;background:#1d1d1d;overflow:hidden;").tooltip(
+                        f"{_raw(k, summary, t, fit)} · counts {round(w * 100)}% of the overall"):
+                    if v:
+                        ui.element("div").style(f"height:100%;width:{max(0, min(100, v)):.0f}%;border-radius:4px;"
+                                                f"background:{PP.PART_COLORS[k]};")
+                ui.label("–" if v is None else f"{v:.0f}").classes("text-[#f0efec] font-mono text-[11px] text-right")
+
+    def _render_detail():
+        detail_box.clear()
+        sid = _selected[0]
+        with detail_box:
+            if sid == "base":
+                base = state.get("base") or {}
+                ui.label(f"BASE VOICE — {base.get('label', '')}").classes("text-[#c8c7ff] font-mono text-[13px]")
+                ui.label("The voice training starts from. Where it beats the zero-shot clips on a part, locking that part "
+                         "keeps the base voice's version of it.").classes(_DIM + " leading-snug")
+                _bars(base.get("fit") or {}, base.get("summary") or {})
+                _play_buttons(base.get("clips") or [])
+                return
+            c = next((x for x in state.get("configs") or [] if x["id"] == sid), None)
+            if c is None:
+                ui.label("Click a dab on the palette to see its scores, hear its clips and see how to train on it.").classes(
+                    _DIM + " leading-snug")
+                return
+            f, s = c.get("fit") or {}, c.get("summary") or {}
+            with ui.row().classes("w-full items-start gap-3 flex-nowrap"):
+                with ui.column().classes("gap-0 flex-grow min-w-0"):
+                    ui.label(BACKENDS[c["backend"]]["label"]).classes("text-white font-mono text-[15px]")
+                    ui.label(_settings_text(c)).classes("text-[#aaa] font-mono text-[11px]")
+                    if c.get("gen_seconds_per_clip"):
+                        ui.label(f"{c['gen_seconds_per_clip']} s per clip").classes("text-[#777] font-mono text-[10px]")
+                if c.get("status") == "done":
+                    with ui.column().classes("gap-0 items-end"):
+                        ui.label(f"{f.get('overall', 0):.0f}").classes("text-[#f0efec] font-mono text-[28px] font-bold leading-none")
+                        ui.label("overall fit").classes("text-[#777] font-mono text-[9px]")
+            if c.get("status") != "done":
+                ui.label({"pending": "Waiting to be sampled.", "running": "Sampling now…"}.get(
+                    c.get("status"), c.get("error", "Failed."))).classes(_DIM)
+                return
+            _bars(f, s)
+            _play_buttons(c.get("clips") or [])
+            with ui.row().classes("w-full gap-2 mt-1"):
+                ui.button("USE THESE SETTINGS", icon="check", on_click=lambda c=c: _use(c)).props(
+                    "color=amber unelevated").classes("font-mono tracking-widest")
+                ui.button("REFINE AROUND IT", icon="tune", on_click=lambda c=c: _refine(c)).props(
+                    "outline color=grey-5").classes("font-mono").tooltip(
+                    "Sample the settings just around this one (each nudged down and up)")
+            if state.get("target"):
+                with ui.expansion("WHAT IT WOULD TEACH · HOW TO TRAIN ON IT", value=True).props(
+                        "dense header-class='text-[#aaa] font-mono text-[11px] px-0'").classes("w-full"):
+                    _render_strategy(c)
 
     def _render_strategy(c: dict):
         t, base = state.get("target") or {}, state.get("base")
@@ -173,97 +347,59 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
         ui.label("A MODEL TRAINED MOSTLY ON THESE CLIPS WOULD…").classes(_LBL)
         if not inh:
             ui.label("…sound like the recordings on every measure here — nothing stands out.").classes(
-                "text-emerald-400 font-mono text-[10px]")
+                "text-[#cfe0cf] font-mono text-[10px]")
         for x in inh:
             with ui.row().classes("items-start gap-2 flex-nowrap"):
-                ui.label("●").classes(("text-red-400" if x["severity"] == "strong" else "text-amber-400") + " text-[10px]")
-                ui.label(x["text"]).classes("text-[#aaa] font-mono text-[10px] leading-snug")
+                ui.label("strong" if x["severity"] == "strong" else "mild").classes(
+                    ("text-red-400" if x["severity"] == "strong" else "text-amber-400")
+                    + " font-mono text-[9px] w-10 shrink-0 mt-[1px]")
+                ui.label(x["text"]).classes("text-[#bbb] font-mono text-[10px] leading-snug")
         teach = SP.teachers(c, base, rec)
         ui.label("WHO SHOULD TEACH EACH PART OF THE MODEL").classes(_LBL + " mt-2")
-        with ui.grid(columns="120px 90px 90px 110px 1fr").classes("w-full gap-x-3 gap-y-1 items-center"):
-            for h in ("PART", "THESE CLIPS", base_label.upper()[:12], "RECORDINGS", "→ BEST TEACHER"):
+        with ui.grid(columns="104px 54px 54px 1fr").classes("w-full gap-x-2 gap-y-1 items-center"):
+            for h in ("PART", "CLIPS", base_label.upper()[:8], "→ BEST TEACHER"):
                 ui.label(h).classes("text-[#555] font-mono text-[9px] tracking-widest")
             for a, v in teach.items():
-                ui.label(_ASPECT_LABEL[a]).classes("text-[#999] font-mono text-[10px]")
-                ui.label("–" if v["setup"] is None else f"{v['setup']:.0f}").classes(f"{_tone(v['setup'])} font-mono text-[10px]")
-                ui.label("–" if v["base"] is None else f"{v['base']:.0f}").classes(f"{_tone(v['base'])} font-mono text-[10px]")
-                ui.label(v["recordings"]).classes(
-                    ("text-emerald-400" if v["recordings"] == "ok" else "text-amber-500") + " font-mono text-[10px]")
+                ui.label(_ASPECT_LABEL[a]).classes("text-[#aaa] font-mono text-[10px]")
+                ui.label("–" if v["setup"] is None else f"{v['setup']:.0f}").classes("text-[#f0efec] font-mono text-[10px]")
+                ui.label("–" if v["base"] is None else f"{v['base']:.0f}").classes("text-[#f0efec] font-mono text-[10px]")
                 best = {"setup": "these clips", "base": f"lock to {base_label}", "recordings": "the recordings"}[v["best"]]
                 ui.label(best + ("  (weak)" if v.get("weak") else "")).classes(
                     ("text-red-400" if v.get("weak") else "text-white") + " font-mono text-[10px] font-bold").tooltip(v["why"])
         ui.label("SUGGESTED TRAINING").classes(_LBL + " mt-2")
         for st in SP.recipe(c, base, rec, base_label):
-            with ui.column().classes("w-full gap-0 pl-2 border-l border-[#2a2a2a]"):
-                ui.label(st["title"]).classes("text-[#ddd] font-mono text-[10px] font-bold")
-                ui.label(f"data: {st['data']}  ·  learning rate {st['lr']:.0e}  ·  ~{st['epochs']} epochs").classes(
-                    "text-[#999] font-mono text-[10px]")
+            with ui.column().classes("w-full gap-0 pl-2 border-l-2 border-[#333]"):
+                ui.label(st["title"]).classes("text-[#eee] font-mono text-[11px] font-bold")
+                ui.label(f"data: {st['data']}  ·  LR {st['lr']:.0e}  ·  ~{st['epochs']} epochs").classes(
+                    "text-[#aaa] font-mono text-[10px]")
                 ui.label("  ·  ".join(f"{_ASPECT_LABEL[a].lower()}: {_match_text(m, base_label)}"
-                                      for a, m in st["match"].items())).classes("text-[#999] font-mono text-[10px]")
-                ui.label(st["why"]).classes("text-[#666] font-mono text-[10px] leading-snug")
+                                      for a, m in st["match"].items())).classes("text-[#aaa] font-mono text-[10px]")
+                ui.label(st["why"]).classes("text-[#777] font-mono text-[10px] leading-snug")
                 for w in st.get("warnings", []):
                     ui.label("⚠ " + w).classes("text-red-400 font-mono text-[10px] leading-snug")
         ui.label("These rules come from one character's experiments (eg2); treat them as a starting point.").classes(
-            "text-[#444] font-mono text-[9px] mt-1")
+            "text-[#555] font-mono text-[9px] mt-1")
+
+    # ── everything ───────────────────────────────────────────────────────────
+    def _select(cid: str):
+        _selected[0] = cid
+        _render_palette()
+        _render_detail()
 
     def _render():
-        rows.clear()
+        if _selected[0] is None or (_selected[0] != "base" and not any(
+                c["id"] == _selected[0] for c in state.get("configs") or [])):
+            _selected[0] = _best_id()
         lines = state.get("lines") or []
-        lines_lbl.set_text(" · ".join(f"{i + 1}: “{l['text']}”" for i, l in enumerate(lines)))
-        configs = SP.ranked(state)
-        if _sort[0] != "overall":
-            done = [c for c in configs if c.get("status") == "done"]
-            done.sort(key=lambda c: -((c.get("fit") or {}).get(_sort[0]) or -1))
-            configs = done + [c for c in configs if c.get("status") != "done"]
-        t = state.get("target") or {}
+        lines_lbl.set_text("Lines every setup speaks — " + " · ".join(
+            f"{i + 1}: “{l['text']}”" for i, l in enumerate(lines)) if lines else "")
         finish_box.clear()
         if state and char_name not in _RUNS and any(c.get("status") == "pending" for c in state.get("configs", [])):
             with finish_box:
                 ui.button("FINISH THE UNSAMPLED SETUPS", on_click=lambda: _launch()).props("flat dense color=amber size=sm")
-        with rows:
-            if not configs:
-                ui.label("No platter yet — pick a size and SAMPLE (or skip this step and choose by hand).").classes(
-                    "text-[#555] font-mono text-[10px]")
-            first = True
-            for rank, c in enumerate(configs, 1):
-                f, s = c.get("fit") or {}, c.get("summary") or {}
-                done = c.get("status") == "done"
-                with ui.column().classes("w-full gap-1 px-3 py-2 rounded border border-[#1e1e1e] bg-[#0f0f0f]"):
-                    with ui.row().classes("w-full items-center gap-3 flex-nowrap"):
-                        ui.label(f"#{rank}" if done else "·").classes("text-[#555] font-mono text-[10px] w-6 shrink-0")
-                        ui.label(c["label"]).classes("text-[#ccc] font-mono text-[11px] flex-grow")
-                        if c.get("origin", "").startswith("refine"):
-                            ui.label("refined").classes("text-[#666] font-mono text-[9px]")
-                        if done:
-                            ui.label(f"{f.get('overall', '?')}").classes(
-                                f"{_tone(f.get('overall'))} font-mono text-sm font-bold").tooltip(
-                                "Overall fit, 0-100: weighted " + ", ".join(
-                                    f"{SP.FIT_LABELS[k].lower()} {int(w * 100)}%" for k, w in SP.FIT_WEIGHTS.items()))
-                            if c.get("gen_seconds_per_clip"):
-                                ui.label(f"{c['gen_seconds_per_clip']} s/clip").classes("text-[#555] font-mono text-[9px]")
-                            ui.button("REFINE", on_click=lambda c=c: _refine(c)).props(
-                                "flat dense color=grey-5 size=sm").tooltip(
-                                "Sample the settings just around this one (each nudged down and up)")
-                            ui.button("USE THESE SETTINGS", on_click=lambda c=c: _use(c)).props(
-                                "unelevated dense color=amber size=sm")
-                        else:
-                            ui.label({"pending": "waiting", "running": "sampling…"}.get(c.get("status"), c.get("status", ""))).classes(
-                                "text-[#666] font-mono text-[10px]")
-                    if c.get("status") == "error":
-                        ui.label(c.get("error", "")[-200:]).classes("text-red-400 font-mono text-[9px]")
-                    if done:
-                        with ui.row().classes("w-full gap-3 flex-wrap items-center"):
-                            for k in SP.FIT_WEIGHTS:
-                                v = f.get(k)
-                                ui.label(f"{SP.FIT_LABELS[k]} {v if v is not None else '–'}").classes(
-                                    f"{_tone(v)} font-mono text-[10px]").tooltip(f"{_raw(k, s, t, f)} — {SP.FIT_HELP[k]}")
-                    if c.get("clips"):
-                        _play_buttons(c["clips"])
-                    if done and t:
-                        with ui.expansion("WHAT IT WOULD TEACH · HOW TO TRAIN ON IT", value=first).props(
-                                "dense header-class='text-[#888] font-mono text-[10px] px-0'").classes("w-full"):
-                            _render_strategy(c)
-                        first = False
+        _render_palette()
+        _render_legend()
+        _render_detail()
 
     def _refresh_status(text: str = "", frac: float | None = None):
         running = char_name in _RUNS
@@ -280,6 +416,7 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
         try:
             if kind in ("target", "base"):
                 _render_target()
+                _render()
                 _refresh_status("Sampling…")
             elif kind == "clip":
                 _refresh_status(f"Sampling {info['config']['label']} — {info['done']}/{info['total']} clips",
@@ -315,6 +452,7 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
                 except RuntimeError:
                     pass
         background_tasks.create(go())
+        setup_exp.set_value(False)
         _refresh_status("Measuring the recordings…", 0.0)
         _render()
 
@@ -334,6 +472,7 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
         state.clear()
         state.update(SP.new_state(char_name, _size[0], SP.grid_configs(_size[0], chosen), lines))
         SP.save_state(char_name, state)
+        _selected[0] = None
         _render_target()
         _launch()
 
@@ -343,7 +482,7 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
             return
         new = SP.refine_configs(cfg, {c["id"] for c in state.get("configs", [])})
         if not new:
-            ui.notify("Its neighbours are already on the platter", type="info")
+            ui.notify("Its neighbours are already on the palette", type="info")
             return
         state["configs"].extend(new)
         SP.save_state(char_name, state)
@@ -368,7 +507,7 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
         if run:
             run["listeners"].discard(_listener)
 
-    _update_eta()
+    _draw_choices()
     _render_target()
     _render()
     _refresh_status("Sampling…" if char_name in _RUNS else (

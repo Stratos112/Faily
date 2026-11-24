@@ -3388,11 +3388,25 @@ class TestHubUi(Sandboxed):
         SP.save_state("alice", st)
         html, client = self.render_wizard("alice")
         texts = " ".join(e.text for e in client.elements.values() if isinstance(getattr(e, "text", None), str))
-        for want in ("USE THESE SETTINGS", "REFINE", "BASE VOICE — Amy", "THE RECORDINGS (5 clips, 1.0 min)",
+        for want in ("USE THESE SETTINGS", "REFINE AROUND IT", "BASE · Amy", "THE TARGET — the real recordings (5 clips · 1.0 min)",
+                     "1 · WHAT TO SAMPLE", "2 · HOW THOROUGH", "QUICK", "BROAD", "How to read a dab",
                      "A MODEL TRAINED MOSTLY ON THESE CLIPS WOULD…", "WHO SHOULD TEACH EACH PART OF THE MODEL",
                      "SUGGESTED TRAINING", "Stage 1 — fresh from Amy", "Stage 2 — blend in the recordings (timbre only)",
                      "lock to Amy", "Flatter melody", "SKIP — CHOOSE BY HAND"):
             self.assertIn(want, texts)
+        # the palette: one dab per setup + the base voice; clicking a dab shows it in the detail panel
+        from nicegui import ui
+        from nicegui.events import GenericEventArguments
+        dabs = [e for e in client.elements.values() if isinstance(e, ui.column) and "cursor-pointer" in e.classes
+                and "absolute" in e.classes]
+        self.assertEqual(len(dabs), 2)
+        base_dab = next(d for d in dabs if any(getattr(c, "text", "") == "BASE · Amy" for c in d.descendants()))
+        from nicegui.events import handle_event
+        for l in list(base_dab._event_listeners.values()):       # the click redraws the palette
+            if l.type == "click":                                # dispatched the way NiceGUI does it
+                handle_event(l.handler, GenericEventArguments(sender=base_dab, client=client, args={}))
+        texts = " ".join(e.text for e in client.elements.values() if isinstance(getattr(e, "text", None), str))
+        self.assertIn("BASE VOICE — Amy", texts)
         ID._SESSIONS.pop("alice", None)
 
     def test_discarding_starts_clean(self):
