@@ -3623,6 +3623,11 @@ class TestHubUi(Sandboxed):
         self.assertIn("Every script category is split across these", texts)
         self.assertIn("100%", texts)
         stepper = next(e for e in client.elements.values() if isinstance(e, ui.stepper))
+        go = next(e for e in client.elements.values() if isinstance(e, ui.button)
+                  and e.text == "CONTINUE WITH THE BLEND (1 configuration)")
+        with mock.patch.object(stepper, "next") as nxt:                     # stepper.next() runs in the browser
+            click(go)                                                        # the big "go" at the top of the platter
+        nxt.assert_called_once()
         stepper.set_value("Zero-Shot Backend")                               # the wizard's backend step shows the blend
         texts = " ".join(e.text for e in client.elements.values() if isinstance(getattr(e, "text", None), str))
         self.assertIn("GENERATE FROM THE BLEND", texts)
@@ -4678,7 +4683,7 @@ class TestSamplePlatter(Sandboxed):
         import inspect
         from faily.ui.tabs import inflation_dialog as D
         src = inspect.getsource(D.open_inflation_dialog)
-        self.assertIn("build_platter_panel(char_name, has_transcripts, _platter_use)", src)
+        self.assertIn("build_platter_panel(char_name, has_transcripts, _platter_use, _platter_continue)", src)
         self.assertLess(src.index('ui.step("Sample Platter")'), src.index('ui.step("Timbral Direction")'))   # first screen
         self.assertIn("_rebuild_params((p1, p2))", src)
 

@@ -56,7 +56,8 @@ def _match_text(v: str, base_label: str) -> str:
 
 
 def build_platter_panel(char_name: str, has_transcripts: bool,
-                        on_use: Callable[[str, float, float], None]) -> Callable[[], None]:
+                        on_use: Callable[[str, float, float], None],
+                        on_continue: Callable[[str], None] | None = None) -> Callable[[], None]:
     """Draws the platter into the current container. on_use(backend, param1, param2) loads a setup
     into the wizard. Returns detach(): stop drawing a running platter into this panel (call it when
     the wizard closes; the run itself goes on and saves its results)."""
@@ -70,6 +71,7 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
     if state:
         SP.refit(state, _W[0])
 
+    go_bar = ui.row().classes("w-full items-center gap-3 px-3 py-2 rounded-lg border border-[#3a2f10] bg-[#141005]")
     ui.label(
         "Each configuration speaks the same few lines in this character's voice and is scored against the character's "
         "REAL recordings. One clip can sound fine and still train a flat, hissy or mumbly voice — a model learns "
@@ -743,6 +745,7 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
         _render_palette()
         _render_tree()
         _render_detail()
+        _render_go()
 
     def _render():
         sel = _selected[0]
@@ -761,6 +764,40 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
         _render_tree()
         _render_legend()
         _render_detail()
+        _render_go()
+
+    def continue_choice() -> tuple[str, str]:
+        """(what CONTINUE does, its label): the blend if it has members, else the selected configuration, else plain."""
+        members = SP.blend_shares(state)
+        if members:
+            return "blend", f"CONTINUE WITH THE BLEND ({len(members)} configuration{'s' if len(members) != 1 else ''})"
+        c = next((x for x in state.get("configs", []) if x["id"] == _selected[0] and x.get("status") == "done"), None)
+        if c is not None:
+            return "config", f"CONTINUE WITH {BACKENDS[c['backend']]['label'].upper()} · {_settings_text(c)}"
+        return "plain", "CONTINUE"
+
+    def _continue():
+        kind, _ = continue_choice()
+        if kind == "config":
+            c = next(x for x in state.get("configs", []) if x["id"] == _selected[0])
+            on_use(c["backend"], c["p1"], c["p2"])        # same as USE THESE SETTINGS
+        elif on_continue:
+            on_continue(kind)
+
+    def _render_go():
+        go_bar.clear()
+        kind, label = continue_choice()
+        with go_bar:
+            with ui.column().classes("gap-0 flex-grow min-w-0"):
+                ui.label({"blend": "Ready: the inflation data will be generated from the blend.",
+                          "config": "Ready: the inflation data will be generated with the selected configuration.",
+                          "plain": "Pick a configuration (or build a BLEND), or continue and choose a backend by hand."}[kind]
+                         ).classes("text-[#ddd] font-mono text-[11px]")
+                ui.label("Next: script categories and clip count → check the backend → GENERATE").classes(
+                    "text-[#777] font-mono text-[10px]")
+            ui.button(label, icon="arrow_forward", on_click=_continue).props(
+                "color=amber unelevated" if kind != "plain" else "outline color=amber").classes(
+                "font-mono tracking-widest")
 
     def _refresh_status(text: str = "", frac: float | None = None):
         running = char_name in _RUNS
@@ -941,6 +978,8 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
         run = _RUNS.get(char_name)
         if run:
             run["listeners"].discard(_listener)
+    detach.continue_choice = continue_choice          # the wizard's bottom CONTINUE uses the same choice
+    detach.do_continue = _continue
 
     _draw_choices()
     _render_target()

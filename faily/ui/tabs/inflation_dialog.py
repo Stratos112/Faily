@@ -274,10 +274,17 @@ def open_inflation_dialog(char_name: str, on_committed: Callable[[], None], pres
                     if _use_setup_ref[0]:
                         _use_setup_ref[0](backend, p1, p2)
                     stepper.next()
-                _platter_detach[0] = build_platter_panel(char_name, has_transcripts, _platter_use)
+
+                def _platter_continue(kind: str):
+                    _use_blend[0] = kind == "blend"          # "plain": choose the backend by hand on step 3
+                    stepper.next()
+                _platter_detach[0] = build_platter_panel(char_name, has_transcripts, _platter_use, _platter_continue)
                 with ui.stepper_navigation():
-                    ui.button("SKIP — CHOOSE BY HAND", on_click=stepper.next).props("flat color=grey").tooltip(
-                        "Go on without the platter; pick the backend and settings yourself in step 3")
+                    ui.button("CONTINUE", icon="arrow_forward", on_click=lambda: _platter_detach[0].do_continue()).props(
+                        "color=amber unelevated").classes("font-mono tracking-widest").tooltip(
+                        "With the blend if it has members, else the selected configuration — same as the button at the top")
+                    ui.button("SKIP — CHOOSE BY HAND", on_click=lambda: _platter_continue("plain")).props(
+                        "flat color=grey").tooltip("Go on without the platter; pick the backend and settings yourself in step 3")
 
             # ══ STEP 1 — TIMBRAL DIRECTION ══════════════════════════════
             with ui.step("Timbral Direction"):
