@@ -1,4 +1,4 @@
-"""Data Inflation wizard — a 4-step dialog (Timbral Direction, Zero-Shot
+"""Data Inflation wizard — a 5-step dialog (Sample Platter, Timbral Direction, Zero-Shot
 Backend, Generate, Review & Commit) that bulk-generates zero-shot clips of a
 character's own voice to inflate their reference pool before Piper training.
 """
@@ -22,7 +22,7 @@ from faily.modules.importer import stage_inflated
 from faily.modules import autoqualify as AQ
 from faily.ui.components import section_label, show_error, model_picker, bind_play, output_url, overlay_host
 from faily.ui.tabs.qualify_dialog import open_qualify_dialog
-from faily.ui.tabs.sample_platter_dialog import open_sample_platter
+from faily.ui.tabs.sample_platter_panel import build_platter_panel
 
 def _section_row(text: str, tip: str):
     with ui.row().classes("items-center gap-1"):
@@ -256,7 +256,21 @@ def open_inflation_dialog(char_name: str, on_committed: Callable[[], None], pres
                 _save_pending[0] = False
                 _save()
 
+        _platter_detach: list = [None]
+        _use_setup_ref: list = [None]          # set by step 2 (it owns the backend picker and sliders)
+
         with ui.stepper().props("flat").classes("w-full bg-transparent") as stepper:
+
+            # ══ STEP 0 — SAMPLE PLATTER ═════════════════════════════════
+            with ui.step("Sample Platter"):
+                def _platter_use(backend: str, p1: float, p2: float):
+                    if _use_setup_ref[0]:
+                        _use_setup_ref[0](backend, p1, p2)
+                    stepper.next()
+                _platter_detach[0] = build_platter_panel(char_name, has_transcripts, _platter_use)
+                with ui.stepper_navigation():
+                    ui.button("SKIP — CHOOSE BY HAND", on_click=stepper.next).props("flat color=grey").tooltip(
+                        "Go on without the platter; pick the backend and settings yourself in step 3")
 
             # ══ STEP 1 — TIMBRAL DIRECTION ══════════════════════════════
             with ui.step("Timbral Direction"):
@@ -325,11 +339,11 @@ def open_inflation_dialog(char_name: str, on_committed: Callable[[], None], pres
 
                 with ui.row().classes("w-full items-center gap-2 px-3 py-2 rounded border border-[#2a2410] bg-[#110e05]"):
                     ui.label(
-                        "Not sure which backend or settings? The sample platter renders a few lines with a "
-                        "spread of setups and scores each against this character's recordings."
+                        "Not sure which backend or settings? The sample platter (first step) compares a spread "
+                        "of setups against this character's recordings and suggests how to train on them."
                     ).classes("text-[#888] font-mono text-[10px] leading-snug flex-grow")
-                    ui.button("SAMPLE PLATTER…", icon="restaurant",
-                              on_click=lambda: open_sample_platter(char_name, has_transcripts, _use_setup)).props(
+                    ui.button("← SAMPLE PLATTER", icon="restaurant",
+                              on_click=lambda: stepper.set_value("Sample Platter")).props(
                         "outline dense color=amber").classes("font-mono shrink-0")
 
                 picker_box = ui.column().classes("w-full gap-1")
@@ -370,6 +384,7 @@ def open_inflation_dialog(char_name: str, on_committed: Callable[[], None], pres
                     _rebuild_params((p1, p2))
                     _save_soon()
 
+                _use_setup_ref[0] = _use_setup
                 _build_picker()
                 _rebuild_params((_param1[0], _param2[0]) if isinstance(resume, dict) else None)
 
@@ -742,6 +757,8 @@ def open_inflation_dialog(char_name: str, on_committed: Callable[[], None], pres
         def _on_hide():
             if _minimized[0]:              # only tucked away: keep generating, keep every clip
                 return
+            if _platter_detach[0]:
+                _platter_detach[0]()       # a running platter goes on (its results are saved); stop drawing it here
             _cancel[0] = True
             _SESSIONS.pop(char_name, None)
             shutil.rmtree(staging_dir, ignore_errors=True)

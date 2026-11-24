@@ -9,7 +9,7 @@ settings per backend on the same few script lines, scores each against the chara
 REAL recordings, and lets the user listen and zoom in (refine) where it looks promising.
 
 Every setup speaks the same lines, so the scores compare like for like. Pure logic; the
-dialog is ui/tabs/sample_platter_dialog.py. Results live in
+panel (the wizard's first step) is ui/tabs/sample_platter_panel.py. Results live in
 characters/<name>/sample_platter/platter.json (+ one folder of clips per setup), replaced
 when a new platter starts and extended by refine.
 """
@@ -469,8 +469,17 @@ async def run(
     root = platter_dir(char_name)
     root.mkdir(parents=True, exist_ok=True)
     state["target"] = await asyncio.to_thread(target_metrics, char_name)
+    state["recordings"] = await asyncio.to_thread(recordings_profile, state["target"], char_name)
     save_state(char_name, state)
     emit("target", state["target"])
+    if (state.get("base") or {}).get("status") != "done" and not cancel_flag[0]:
+        try:
+            await run_base(char_name, state)
+        except Exception as exc:                          # noqa: BLE001  (the base row is a comparison, never a blocker)
+            state["base"] = None
+            emit("error", {"config": {"label": "base voice"}, "error": str(exc)})
+        save_state(char_name, state)
+        emit("base", state.get("base") or {})
 
     pending = [c for c in state["configs"] if c.get("status") == "pending"]
     lines = state["lines"]
@@ -544,3 +553,205 @@ async def run(
                 emit("config", {"config": cfg})
     save_state(char_name, state)
     return state
+
+
+# ── the base voice row ───────────────────────────────────────────────────────
+
+def base_voice_key() -> str:
+    """The base voice the TRAINING tab trains from (the default_base_voice setting)."""
+    from faily.core.settings import get_default_base_voice
+    return get_default_base_voice()
+
+
+async def run_base(char_name: str, state: dict) -> dict | None:
+    """Render the platter's lines with the base voice's preview model (CPU, the piper binary) and
+    measure them like a setup: what LOCKING an aspect would keep. None if the base voice's preview
+    model isn't downloaded."""
+    from faily.modules import piper as P
+
+    key = base_voice_key()
+    if key not in P.BASE_VOICES or not P.sample_ready(key):
+        state["base"] = None
+        return None
+    onnx = P.sample_onnx_path(key)
+    bdir = platter_dir(char_name) / f"base~{key}"
+    bdir.mkdir(parents=True, exist_ok=True)
+    row = {"key": key, "label": P.BASE_VOICES[key].get("label", key), "clips": [], "status": "running"}
+    measures = []
+    for i, line in enumerate(state["lines"]):
+        dest = bdir / f"line{i + 1}.wav"
+        clip = {"line": i}
+        try:
+            if not dest.exists():
+                await asyncio.to_thread(P.infer, line["text"], onnx, dest)
+            m = await asyncio.to_thread(measure_clip, dest, line["text"])
+            measures.append(m)
+            clip["path"] = dest.relative_to(CHARACTERS_DIR / char_name).as_posix()
+            clip["issues"] = clip_flags(m)
+            clip.update({k: m.get(k) for k in ("cer", "sib", "pitch", "pitch_range", "creak", "dur", "words")})
+        except Exception as exc:                      # noqa: BLE001
+            clip["error"] = str(exc)[-300:]
+        row["clips"].append(clip)
+    row["summary"] = summarize(measures)
+    row["fit"] = fit(row["summary"], state.get("target") or {}, sum(1 for c in row["clips"] if c.get("path") and not c.get("issues")),
+                     len(row["clips"]))
+    row["status"] = "done" if measures else "error"
+    state["base"] = row
+    return row
+
+
+# ── what a model trained on a setup would inherit ────────────────────────────
+# Thresholds for the plain-language readout. Each line is a consequence you'd hear in a
+# Piper voice trained mostly on the setup's clips, not a defect of any one clip.
+
+def inherits(summary: dict, fit_parts: dict, target: dict) -> list[dict]:
+    """[{aspect, severity: "strong"|"mild", text}], worst first. Only gaps worth mentioning."""
+    out = []
+
+    def add(aspect, score, text):
+        if score is None or score >= 75:
+            return
+        out.append({"aspect": aspect, "severity": "strong" if score < 50 else "mild", "score": score, "text": text})
+
+    s, t, f = summary, target, fit_parts
+    if s.get("cer") is not None:
+        add("pronunciation", f.get("clarity"),
+            f"Consonants come through less clearly ({s['cer']:.0f}% character errors) — the model would "
+            "learn mumbled, smeared words.")
+    if s.get("pitch_range") and t.get("pitch_range"):
+        r = s["pitch_range"] / t["pitch_range"]
+        add("rhythm", f.get("melody"),
+            f"{'Flatter' if r < 1 else 'More animated'} melody than the recordings ({s['pitch_range']:.1f} vs "
+            f"{t['pitch_range']:.1f} semitones) — the model would sound "
+            f"{'even and read-aloud' if r < 1 else 'more sing-song than they do'}.")
+    if s.get("wps") and t.get("wps"):
+        r = s["wps"] / t["wps"]
+        add("rhythm", f.get("pace"),
+            f"{'Faster' if r > 1 else 'Slower'} than the recordings ({s['wps']:.1f} vs {t['wps']:.1f} words/s"
+            f"{', theirs include pauses' if r > 1 else ''}) — the model would talk "
+            f"{'quicker and more clipped' if r > 1 else 'slower and more drawn out'}.")
+    if s.get("sib") is not None and t.get("sib") is not None:
+        d = s["sib"] - t["sib"]
+        add("timbre", f.get("sibilance"),
+            f"s / sh sounds {abs(d):.0f} dB {'louder' if d > 0 else 'softer'} than in the recordings — the model "
+            f"would have {'sharp, hissy' if d > 0 else 'dull, soft'} s sounds.")
+    if s.get("creak") is not None and t.get("creak") is not None:
+        add("timbre", f.get("creak"),
+            f"Creak / vocal fry in {s['creak']:.0f}% of voiced sound (recordings {t['creak']:.0f}%) — the model "
+            "would pick up gravelly, creaky phrase endings.")
+    if s.get("pitch") and t.get("pitch"):
+        st = 12 * math.log2(s["pitch"] / t["pitch"])
+        add("timbre", f.get("pitch"),
+            f"Pitched {abs(st):.1f} semitones {'higher' if st > 0 else 'lower'} than the recordings — the model's "
+            f"voice would sit {'higher' if st > 0 else 'lower'}.")
+    add("timbre", f.get("match"),
+        f"Overall tone differs from the recordings (spectrum match {f.get('voice_match')}%) — the model would "
+        "sound like a different person with a similar voice.")
+    out.sort(key=lambda x: x["score"])
+    return out
+
+
+# ── which source should teach each part of the model ─────────────────────────
+# Piper's three lockable parts (piper.MATCH_ASPECTS) and the measures that show how good a
+# source is at teaching each. The recordings are the target, so they always "match" on
+# melody/pace/timbre; what limits them as a teacher is data quality and quantity. On eg2
+# (recordings at 31% character errors, ~10 min, room noise), every part trained on them —
+# even rhythm alone, with everything else locked and verified frozen — turned the voice
+# mumbly; the zero-shot clips taught crisp pronunciation; locking rhythm to the base voice
+# kept the best delivery; a little of the recordings blended into timbre only (low LR) gave
+# the preferred model.
+RECORDINGS_CLEAR_CER = 15.0        # recordings above this teach mumbling to any part they train
+RECORDINGS_ENOUGH_MIN = 20.0       # below this, recordings can't be a part's only teacher
+TEACH_MARGIN = 5.0                 # a source must beat locking (the base voice) by this to be worth unlocking
+WEAK_TEACHER = 50.0                # a part whose best teacher scores under this will carry that teacher's flaws
+
+ASPECT_PARTS = {
+    "pronunciation": ("clarity",),
+    "rhythm": ("melody", "pace", "creak"),
+    "timbre": ("match", "sibilance", "creak", "pitch"),
+}
+
+
+def _part_mean(fit_parts: dict, keys) -> float | None:
+    vals = [fit_parts.get(k) for k in keys if fit_parts.get(k) is not None]
+    return round(float(np.mean(vals)), 1) if vals else None
+
+
+def recordings_profile(target: dict, char_name: str | None = None) -> dict:
+    """Whether the recordings are clear enough / long enough to teach a part directly."""
+    minutes = None
+    if char_name:
+        try:
+            from faily.core import refs
+            minutes = round(sum(refs.clip_seconds(Path(c["audio"])) for c in recordings(char_name)) / 60, 1)
+        except Exception:                      # noqa: BLE001
+            minutes = None
+    cer = target.get("cer")
+    return {"minutes": minutes, "cer": cer,
+            "clear": cer is None or cer <= RECORDINGS_CLEAR_CER,
+            "enough": minutes is None or minutes >= RECORDINGS_ENOUGH_MIN}
+
+
+def teachers(cfg: dict, base: dict | None, rec: dict) -> dict:
+    """{aspect: {"setup": score, "base": score, "recordings": str, "best": "setup"|"base"|"recordings", "why": str}}."""
+    out = {}
+    sf, bf = cfg.get("fit") or {}, (base or {}).get("fit") or {}
+    for aspect, keys in ASPECT_PARTS.items():
+        s, b = _part_mean(sf, keys), _part_mean(bf, keys) if base else None
+        if aspect == "timbre":
+            b = None                           # the base voice is someone else: locking timbre never helps
+        rec_ok = rec["clear"] and rec["enough"]
+        if rec_ok and aspect != "pronunciation":
+            best, why = "recordings", "the recordings are clear and long enough to teach it directly"
+        elif s is not None and (b is None or s >= b + TEACH_MARGIN):
+            best = "setup"
+            why = (f"these clips score {s:.0f}" + (f" vs the base voice's {b:.0f}" if b is not None else "")
+                   + (" — and the recordings are too " + ("mumbly" if not rec["clear"] else "short")
+                      + " to teach it" if not rec_ok else ""))
+        elif b is not None:
+            best = "base"
+            why = (f"the base voice scores {b:.0f} vs these clips' {s:.0f}" if s is not None else "no measure for these clips") \
+                + " — lock it" + ("" if rec_ok else (", and the recordings are too " + ("mumbly" if not rec["clear"] else "short")
+                                                     + " to teach it"))
+        else:
+            best, why = "setup", "nothing to compare against"
+        best_score = {"setup": s, "base": b}.get(best)
+        out[aspect] = {"setup": s, "base": b, "best": best, "why": why,
+                       "weak": best_score is not None and best_score < WEAK_TEACHER,
+                       "recordings": "ok" if rec_ok else ("too mumbly" if not rec["clear"] else "too little audio")}
+    return out
+
+
+def recipe(cfg: dict, base: dict | None, rec: dict, base_label: str = "the base voice") -> list[dict]:
+    """A staged training plan from teachers(): [{title, data, match, lr, epochs, why}]. The numbers
+    are what worked on eg2 (stage 1 plateaued in ~10-15 epochs at 1e-4; the blend at 1e-5 x 20)."""
+    t = teachers(cfg, base, rec)
+    match1 = {a: ("reference" if t[a]["best"] in ("setup", "recordings") else "base") for a in ASPECT_PARTS}
+    match1["timbre"] = "reference"
+    unlocked = [a for a, v in match1.items() if v == "reference"]
+    locked = [a for a, v in match1.items() if v == "base"]
+    steps = [{
+        "title": f"Stage 1 — fresh from {base_label}",
+        "data": "the inflated clips made with this setup" + (" + the recordings" if rec["clear"] and rec["enough"] else ""),
+        "match": match1, "lr": 1e-4, "epochs": 25,
+        "why": ("Unlock " + ", ".join(unlocked) + " (best taught by "
+                + ", ".join(f"{a}: {t[a]['best']}" for a in unlocked) + ")"
+                + (f"; lock {', '.join(locked)} to {base_label} ({'; '.join(t[a]['why'] for a in locked)})" if locked else "")
+                + ". Save the checkpoint with the best clarity / voice match; on eg2 it plateaued after 10-15 epochs."),
+    }]
+    if not (rec["clear"] and rec["enough"]):
+        steps.append({
+            "title": "Stage 2 — blend in the recordings (timbre only)",
+            "data": "everything (inflated + recordings)",
+            "match": {"timbre": "reference", "rhythm": "base", "pronunciation": "base"}, "lr": 1e-5, "epochs": 20,
+            "why": ("Resume stage 1's saved model. The recordings are " + ("mumbly" if not rec["clear"] else "short")
+                    + ", so they only touch timbre, gently: this adds their own colour without teaching their "
+                    "articulation. On eg2 this was the preferred model (crisper than the recordings-heavy ones, "
+                    "more like her than stage 1)."),
+        })
+    warnings = [f"No good teacher for {a} here (best {t[a][t[a]['best']]:.0f}/100) — the model will carry these "
+                f"clips' {a} flaws; another setup may do better." for a in ASPECT_PARTS
+                if t[a]["weak"] and t[a]["best"] in ("setup", "base")]
+    if warnings:
+        steps[0]["warnings"] = warnings
+    return steps

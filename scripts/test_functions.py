@@ -2975,6 +2975,13 @@ def _ui_client():
             _UI["clients"].append(ui.context.client)
             open_training_dialog(name, lambda: None)
 
+        @ui.page("/clipeditor")
+        def clipeditor():
+            from faily.ui.tabs.qualify_sections import ClipEditor
+            _UI["clients"].append(ui.context.client)
+            clip, sug = _UI["editor_case"]
+            _UI["editor"] = ClipEditor(clip, sug)
+
         @ui.page("/progress")
         def progress():
             from faily.ui.training_charts import history_chart
@@ -2984,6 +2991,93 @@ def _ui_client():
         ui.run_with(app, storage_secret="faily-test")
         _UI["client"] = TestClient(app)
     return _UI["client"]
+
+
+class TestQualifyEditorUi(Sandboxed):
+    """The qualify screen's per-clip sections (ui/tabs/qualify_sections.py), rendered server-side."""
+
+    def render(self, sug, *, source="", transcript="Hello there, how are you doing today?"):
+        from faily.modules import qualify as K
+        audio = write_wav(P.CHARACTERS_DIR / "alice" / "refs" / "c1.wav", speechish(4.0))
+        _UI.setdefault("clients", [])
+        _UI["editor_case"] = (K.Clip("refs/c1.wav", audio, transcript, source), sug)
+        _ui_client()
+        _UI["editor_case"] = (K.Clip("refs/c1.wav", audio, transcript, source), sug)
+        self.assertEqual(_ui_client().get("/clipeditor").status_code, 200)
+        return _UI["editor"], _UI["clients"][-1]
+
+    def expansions(self, client):
+        from nicegui import ui
+        return [e for e in client.elements.values() if isinstance(e, ui.expansion)]
+
+    def test_every_characteristic_is_there_and_collapsed_when_fine(self):
+        from nicegui import ui
+        ed, client = self.render({})                       # no checks ran at all
+        self.assertEqual(set(ed.use), {"volume", "trim", "slices", "transcript"})
+        self.assertTrue(all(not e.value for e in self.expansions(client)))      # nothing suggested: all collapsed
+        self.assertTrue(all(not cb.value for cb in ed.use.values()))            # and nothing ticked
+        texts = [e.text for e in client.elements.values() if isinstance(getattr(e, "text", None), str)]
+        self.assertIn("not checked", texts)
+        self.assertEqual(ed.ctl["text"].value, "Hello there, how are you doing today?")   # editable anyway
+        self.assertEqual(ed.audio_args(), (0.0, 0.0, None, ()))
+        self.assertIsNone(ed.transcript())
+
+    def test_an_issue_opens_and_ticks_only_its_section(self):
+        sug = {"volume": {"issues": ["6.0 dB too quiet"], "gain_db": 6.0, "level_db": -32, "target_db": -26, "peak": 0.2},
+               "transcript": {"issues": [], "wer": 0.0, "suggested": "Hello there, how are you doing today?"}}
+        ed, client = self.render(sug)
+        opened = [e for e in self.expansions(client) if e.value]
+        self.assertEqual(len(opened), 1)
+        self.assertTrue(ed.use["volume"].value)
+        self.assertFalse(ed.use["transcript"].value)
+        self.assertEqual(ed.audio_args()[0], 6.0)
+
+    @regression("An inflated clip whose words matched its script showed no text box, so its transcript couldn't be edited.",
+                "Keep qualify_sections.ClipEditor giving every clip an editable TRANSCRIPT/SCRIPT section.")
+    def test_a_matching_generated_clip_can_still_have_its_text_edited(self):
+        audit = {"events": [], "mute": [], "issues": [], "snr_db": 30.0, "recommend_delete": False,
+                 "words": {"kind": "ok", "heard": "Hello there, how are you doing today?"}}
+        ed, client = self.render({"artifacts": audit}, source="inflated")
+        self.assertFalse(ed.use["transcript"].value)
+        ed.ctl["text"].value = "Hello there, how are you doing now?"
+        self.assertTrue(ed.use["transcript"].value)                            # editing ticks it
+        self.assertEqual(ed.transcript(), "Hello there, how are you doing now?")
+
+    def test_new_slice_by_dragging_and_adjusting_its_edges(self):
+        from nicegui import ui
+        from nicegui.events import GenericEventArguments
+        ed, client = self.render({})
+        canvas = next(e for e in client.elements.values() if isinstance(e, ui.interactive_image))
+        new_btn = next(e for e in client.elements.values() if isinstance(e, ui.button) and e.text == "NEW SLICE")
+        new_btn._event_listeners and [l.handler(GenericEventArguments(sender=new_btn, client=client, args={}))
+                                      for l in new_btn._event_listeners.values() if l.type == "click"]
+
+        def mouse(kind, x):
+            for l in canvas._event_listeners.values():
+                if l.type == "mouse":
+                    l.handler(GenericEventArguments(sender=canvas, client=client,
+                                                    args={"mouse_event_type": kind, "image_x": x, "image_y": 30}))
+        mouse("mousedown", 250)                                                  # 1/4 of the way in
+        mouse("mouseup", 500)                                                    # to halfway: 1.0 - 2.0 s of 4 s
+        self.assertTrue(ed.use["slices"].value)
+        (a, b), = ed.ctl["slices"].ranges()
+        self.assertAlmostEqual(a, 1.0, delta=0.02)
+        self.assertAlmostEqual(b, 2.0, delta=0.02)
+        self.assertEqual(ed.audio_args()[3], ((a, b),))
+        rng = [e for e in client.elements.values() if isinstance(e, ui.range) and e.props.get("max") == 4.0][-1]
+        rng.value = {"min": 1.2, "max": 1.6}                                     # drag its edges
+        self.assertEqual(ed.ctl["slices"].ranges(), [(1.2, 1.6)])
+        mouse("mousedown", 900); mouse("mouseup", 950)                           # not in NEW SLICE mode: ignored
+        self.assertEqual(len(ed.ctl["slices"].ranges()), 1)
+
+    def test_found_noises_become_adjustable_slices(self):
+        from faily.modules.inflation_audit import Event
+        audit = {"events": [Event(1.0, 1.3, "breath", -20.0, "inside"), Event(2.5, 2.6, "click", -10.0, "inside")],
+                 "mute": [(1.0, 1.3), (2.5, 2.6)], "issues": [], "snr_db": 30.0, "recommend_delete": False}
+        ed, client = self.render({"artifacts": audit})                          # a recording: breaths start unticked
+        self.assertTrue(ed.use["slices"].value)
+        self.assertEqual(ed.ctl["slices"].ranges(), [(2.5, 2.6)])
+        self.assertEqual(len(ed.ctl["slices"].slices), 2)
 
 
 class TestHubUi(Sandboxed):
@@ -3262,12 +3356,43 @@ class TestHubUi(Sandboxed):
         self.assertTrue({"Saved line number 0.", "Saved line number 1.", "Saved line number 2."} <= texts)
         self.assertTrue(any(t.startswith("restored 3 clips") for t in texts))
         self.assertIn("2 / 3 selected", " ".join(texts))                                 # the untick was remembered
-        boxes = [e for e in client.elements.values() if isinstance(e, ui.checkbox)]
+        from faily.modules.vc import BACKENDS
+        backend_labels = {v["label"] for v in BACKENDS.values()}          # the sample platter's backend picks
+        boxes = [e for e in client.elements.values() if isinstance(e, ui.checkbox) and e.text not in backend_labels]
         self.assertEqual(sorted(b.value for b in boxes), [False, True, True])
         # unticking a clip is saved (no event loop in this harness, so it is written straight away)
         next(b for b in boxes if b.value).value = False
         saved = inf.load_session(d)
         self.assertEqual(sum(c.accepted for c in saved["candidates"]), 1)
+        ID._SESSIONS.pop("alice", None)
+
+    def test_sample_platter_is_the_first_step_and_shows_the_strategy(self):
+        from faily.modules import sample_platter as SP
+        from faily.ui.tabs import inflation_dialog as ID
+        make_mixed("alice")
+        ID._SESSIONS.pop("alice", None)
+        lines = [{"category": "conversation", "text": "Never mind, I found it in my pocket."}]
+        cfg = SP._config("chatterbox", 0.3, 0.5)
+        clip = SP.platter_dir("alice") / "c" / "line1.wav"
+        write_wav(clip, speechish(2.0))
+        cfg.update(status="done", gen_seconds_per_clip=1.8,
+                   clips=[{"line": 0, "path": clip.relative_to(P.CHARACTERS_DIR / "alice").as_posix(), "cer": 4.0, "issues": []}],
+                   summary={"cer": 4.0, "pitch_range": 2.5, "wps": 3.8, "sib": -1.0, "creak": 25.0, "pitch": 240.0},
+                   fit={"overall": 55.0, "clarity": 96.0, "match": 60.0, "melody": 20.0, "sibilance": 15.0, "pitch": 50.0,
+                        "pace": 20.0, "creak": 5.0, "reliability": 100.0, "voice_match": 90.0})
+        st = SP.new_state("alice", "quick", [cfg], lines)
+        st["target"] = {"pitch": 272.0, "pitch_range": 5.4, "wps": 2.1, "sib": -8.6, "creak": 0.0, "cer": 31.0, "n_clips": 5}
+        st["recordings"] = {"clear": False, "enough": False, "cer": 31.0, "minutes": 1.0}
+        st["base"] = {"key": "amy", "label": "Amy", "status": "done", "clips": [], "summary": {},
+                      "fit": {"clarity": 47.0, "melody": 99.0, "pace": 51.0, "creak": 100.0}}
+        SP.save_state("alice", st)
+        html, client = self.render_wizard("alice")
+        texts = " ".join(e.text for e in client.elements.values() if isinstance(getattr(e, "text", None), str))
+        for want in ("USE THESE SETTINGS", "REFINE", "BASE VOICE — Amy", "THE RECORDINGS (5 clips, 1.0 min)",
+                     "A MODEL TRAINED MOSTLY ON THESE CLIPS WOULD…", "WHO SHOULD TEACH EACH PART OF THE MODEL",
+                     "SUGGESTED TRAINING", "Stage 1 — fresh from Amy", "Stage 2 — blend in the recordings (timbre only)",
+                     "lock to Amy", "Flatter melody", "SKIP — CHOOSE BY HAND"):
+            self.assertIn(want, texts)
         ID._SESSIONS.pop("alice", None)
 
     def test_discarding_starts_clean(self):
@@ -3992,6 +4117,56 @@ class TestSamplePlatter(Sandboxed):
         self.assertEqual(sparse["overall"], 100.0)
         self.assertAlmostEqual(sum(self.SP.FIT_WEIGHTS.values()), 1.0)
 
+    def _strategy_fixture(self, setup_parts, base_parts):
+        cfg = {"fit": setup_parts}
+        base = {"fit": base_parts, "label": "Amy"}
+        return cfg, base
+
+    def test_teachers_lock_rhythm_when_the_clips_are_flat_and_the_recordings_mumbly(self):
+        """eg2 / F5: crisp but flat, creaky clips; mumbly 10-minute recordings."""
+        cfg, base = self._strategy_fixture(
+            {"clarity": 100, "melody": 20, "pace": 19, "creak": 8, "match": 65, "sibilance": 15, "pitch": 51},
+            {"clarity": 47, "melody": 99, "pace": 51, "creak": 100})
+        rec = {"clear": False, "enough": False, "cer": 31.0, "minutes": 10.4}
+        t = self.SP.teachers(cfg, base, rec)
+        self.assertEqual(t["pronunciation"]["best"], "setup")
+        self.assertEqual(t["rhythm"]["best"], "base")
+        self.assertEqual(t["timbre"]["best"], "setup")          # locking timbre to another person never helps
+        self.assertTrue(t["timbre"]["weak"])
+        steps = self.SP.recipe(cfg, base, rec, "Amy")
+        self.assertEqual(steps[0]["match"], {"pronunciation": "reference", "rhythm": "base", "timbre": "reference"})
+        self.assertEqual(len(steps), 2)                          # mumbly recordings -> the timbre-only blend
+        self.assertEqual(steps[1]["match"], {"timbre": "reference", "rhythm": "base", "pronunciation": "base"})
+        self.assertTrue(any("timbre" in w for w in steps[0].get("warnings", [])))
+
+    def test_teachers_unlock_rhythm_when_the_clips_beat_the_base(self):
+        cfg, base = self._strategy_fixture({"clarity": 90, "melody": 90, "pace": 85, "creak": 100, "match": 90},
+                                           {"clarity": 60, "melody": 50, "pace": 40, "creak": 100})
+        t = self.SP.teachers(cfg, base, {"clear": False, "enough": False})
+        self.assertEqual(t["rhythm"]["best"], "setup")
+
+    def test_clear_long_recordings_teach_directly_and_skip_the_blend(self):
+        cfg, base = self._strategy_fixture({"clarity": 90, "melody": 40, "pace": 40, "match": 80}, {"clarity": 60, "melody": 90, "pace": 90})
+        rec = {"clear": True, "enough": True, "cer": 8.0, "minutes": 45}
+        t = self.SP.teachers(cfg, base, rec)
+        self.assertEqual(t["rhythm"]["best"], "recordings")
+        self.assertEqual(t["pronunciation"]["best"], "setup")    # the recordings never outrank crisp clips on clarity
+        steps = self.SP.recipe(cfg, base, rec)
+        self.assertEqual(len(steps), 1)
+        self.assertIn("recordings", steps[0]["data"])
+
+    def test_inherits_names_the_consequences_worst_first(self):
+        t = {"pitch_range": 5.4, "wps": 2.1, "sib": -8.6, "creak": 0.0, "pitch": 272.0}
+        s = {"cer": 2.0, "pitch_range": 2.5, "wps": 3.8, "sib": -1.0, "creak": 25.0, "pitch": 240.0}
+        f = self.SP.fit({**s, "ltas": None}, t, 3, 3)
+        out = self.SP.inherits(s, f, t)
+        text = " ".join(x["text"] for x in out)
+        for word in ("Flatter", "Faster", "louder", "Creak"):
+            self.assertIn(word, text)
+        self.assertNotIn("Consonants", text)                     # clear clips: no pronunciation warning
+        self.assertEqual([x["score"] for x in out], sorted(x["score"] for x in out))
+        self.assertEqual(self.SP.inherits(t, self.SP.fit({**t, "cer": 3.0}, t, 3, 3), t), [])
+
     def test_state_roundtrip_and_ranking(self):
         make_char("alice", refs=1)
         cfgs = self.SP.grid_configs("quick", ["chatterbox"])
@@ -4034,6 +4209,8 @@ class TestSamplePlatter(Sandboxed):
                                                    "pitch": 250.0, "pitch_range": 4.0, "creak": 0.0, "cer": 5.0, "sib": -9.0}
         with mock.patch.object(self.SP, "generate", fake_generate), mock.patch.object(self.SP, "build_ref_audio", fake_ref), \
                 mock.patch.object(self.SP, "measure_clip", meas), \
+                mock.patch.object(self.SP, "run_base", mock.AsyncMock(return_value=None)), \
+                mock.patch.object(self.SP, "recordings_profile", lambda t, c=None: {"clear": False, "enough": False}), \
                 mock.patch.object(self.SP, "target_metrics", lambda c: {"ltas": list(np.linspace(-1, 1, 64)), "pitch": 250.0,
                                                                         "pitch_range": 5.0, "wps": 2.5, "sib": -9.0, "creak": 0.0}):
             out = asyncio.run(self.SP.run("alice", st, cancel))
@@ -4060,7 +4237,8 @@ class TestSamplePlatter(Sandboxed):
         import inspect
         from faily.ui.tabs import inflation_dialog as D
         src = inspect.getsource(D.open_inflation_dialog)
-        self.assertIn("open_sample_platter(char_name, has_transcripts, _use_setup)", src)
+        self.assertIn("build_platter_panel(char_name, has_transcripts, _platter_use)", src)
+        self.assertLess(src.index('ui.step("Sample Platter")'), src.index('ui.step("Timbral Direction")'))   # first screen
         self.assertIn("_rebuild_params((p1, p2))", src)
 
 

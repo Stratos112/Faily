@@ -8,7 +8,6 @@ fix. ACCEPT applies the fixes that are ticked, IGNORE leaves the clip alone, DEL
 removes it. Nothing is applied without you looking at it. Logic lives in
 faily/modules/qualify.py.
 """
-import html
 import shutil
 import time
 from pathlib import Path
@@ -22,14 +21,12 @@ from faily.modules import inflation_audit as PA
 from faily.modules import autoqualify as AQ
 from faily.modules.importer import commit_stage, discard_stage
 from faily.ui.components import bind_play, play_url, show_error
-from faily.ui.waveform import region_picker
+from faily.ui.tabs.qualify_sections import ClipEditor
 
 _PASSES = ("volume", "trim", "transcript")
 _TITLES = {"volume": "VOLUME", "trim": "TRIM", "transcript": "TRANSCRIPT", "artifacts": "NOISES"}
 _PREVIEW_DIR = TMP_DIR / "qualify_preview"
 _LBL = "text-[#444] font-mono text-[10px] tracking-widest"
-_SECTION = "w-full gap-1 rounded border border-[#3a3217] bg-[#14110a] p-3"      # has an issue
-_SECTION_OK = "w-full gap-1 rounded border border-[#1d3a26] bg-[#0d1a12] p-3"   # nothing wrong
 
 
 def _url(path: Path) -> str:
@@ -211,7 +208,7 @@ def open_qualify_dialog(char_name: str, on_done=lambda: None, staging: dict | No
                 "Also step through clips with no issues", value=False,
             ).props("dense color=amber").classes("font-mono text-[11px] text-[#888] mt-1").tooltip(
                 "Normally only clips with a problem come up. Tick this to see every checked clip — "
-                "sections with nothing wrong are shown in green."
+                "sections with nothing wrong are collapsed in green (open any of them to edit anyway)."
             )
             with ui.row().classes("gap-2 mt-2 items-center"):
                 ui.button(
@@ -322,30 +319,8 @@ def open_qualify_dialog(char_name: str, on_done=lambda: None, staging: dict | No
     def _show_clip(key: str):
         sug = by_clip[key]
         clip = clips[key]
-        use: dict = {}                # section -> its tick box
-        ctl: dict = {}                # control widgets by name
         audit = sug.get("artifacts")
         generated = clip.source == "inflated"
-        mute_boxes: list[tuple] = []  # (checkbox, (start, end)) per noise between words
-        GOOD = "text-[#6fbf8b]"
-
-        def header(title: str, ok: bool, status: str, tickable: bool = True, ticked: bool | None = None):
-            """Section header: tick box (the fix is applied if ticked) + 'no issue' or the problem."""
-            with ui.row().classes("w-full items-center gap-2"):
-                if tickable:
-                    cb = ui.checkbox(title, value=(not ok) if ticked is None else ticked).props(
-                        "dense color=green" if ok else "dense color=amber"
-                    ).classes("font-mono text-[11px] text-[#bbb]")
-                else:
-                    cb = None
-                    ui.label(title).classes("font-mono text-[11px] text-[#bbb]")
-                ui.label("✓ no issue" if ok else status).classes(
-                    f"{GOOD if ok else 'text-[#c9a227]'} font-mono text-[10px] flex-grow"
-                )
-            return cb
-
-        def tick_on_edit(widget, name: str):
-            widget.on_value_change(lambda e: use[name].set_value(True))
 
         with ui.row().classes("w-full items-center gap-2 flex-nowrap"):
             btn = ui.button(icon="play_arrow").props("round flat color=amber")
@@ -361,151 +336,22 @@ def open_qualify_dialog(char_name: str, on_done=lambda: None, staging: dict | No
         if audit and audit["recommend_delete"]:
             ui.label(f"Recommended: delete this clip — {audit['reason']}.").classes("text-red-400 font-mono text-[11px]")
 
-        # VOLUME ------------------------------------------------------------
-        if "volume" in sug:
-            r = sug["volume"]
-            ok = not r["issues"]
-            with ui.column().classes(_SECTION_OK if ok else _SECTION):
-                use["volume"] = header("VOLUME", ok, "; ".join(r["issues"]))
-                ui.label(f"Speech level {r['level_db']:.0f} dBFS (typical for this set {r['target_db']:.0f}) · "
-                         f"peak {r['peak']:.2f}" + (f"  —  {r['note']}" if r.get("note") else "")).classes(
-                    "text-[#666] font-mono text-[10px]")
-                ctl["gain"] = ui.number(value=r["gain_db"], format="%.1f", step=0.5, min=-24, max=24, label="change").props(
-                    "dense outlined dark suffix=dB").classes("w-32 font-mono")
-                tick_on_edit(ctl["gain"], "volume")
-
-        # TRIM: waveform + region ---------------------------------------------
-        if "trim" in sug:
-            r = sug["trim"]
-            ok = not r["issues"]
-            with ui.column().classes(_SECTION_OK if ok else _SECTION):
-                use["trim"] = header("TRIM", ok, "; ".join(r["issues"]))
-                lead, tail = r["speech_start"], r["duration"] - r["speech_end"]
-                ui.label(f"{r['duration']:.1f} s long · {lead:.1f} s before the speech, {tail:.1f} s after").classes(
-                    "text-[#666] font-mono text-[10px]")
-                if r.get("caution"):
-                    ui.label("⚠ " + r["caution"]).classes("text-amber-500 font-mono text-[10px]")
-                if r.get("note"):
-                    ui.label(r["note"]).classes("text-[#7a9a7a] font-mono text-[10px]")
-                marks = [(e.start, e.end) for e in (audit["events"] if audit else [])]
-                ctl["region"] = region_picker(
-                    clip.audio, r["trim_start"], r["trim_end"], marks=marks,
-                    on_change=lambda a, b: use["trim"].set_value(True),
-                )
-                if marks:
-                    ui.label("red = a noise that was found").classes("text-[#a55] font-mono text-[9px]")
-
-        # NOISES ------------------------------------------------------------
-        if audit is not None:
-            if audit["mute"]:
-                with ui.column().classes(_SECTION):
-                    header("NOISES BETWEEN WORDS", False, "ticked ones are muted — the timing doesn't change", tickable=False)
-                    if clip.source != "inflated":
-                        ui.label("Natural breaths in a recording start unticked.").classes("text-[#666] font-mono text-[10px]")
-                    for e in (e for e in audit["events"] if e.where == "inside"):
-                        natural = not generated and e.kind == "breath"        # a person breathing is normal
-                        cb = ui.checkbox(f"{e.kind}  {e.start:.2f} – {e.end:.2f} s  ({e.level_db:+.0f} dB vs speech)",
-                                         value=not natural)
-                        cb.props("dense color=amber").classes("font-mono text-[11px] text-[#bbb]")
-                        mute_boxes.append((cb, (e.start, e.end)))
-            else:
-                with ui.column().classes(_SECTION_OK):
-                    header("NOISES", True, "", tickable=False)
-                    ui.label("No breaths, hiss or stray noises between the words."
-                             + (f"  ({audit['skipped']} possible one{'s' if audit['skipped'] != 1 else ''} left alone: "
-                                "removing it would change the words.)" if audit.get("skipped") else "")).classes(
-                        "text-[#666] font-mono text-[10px]")
-
-            # generated clips: the script, and duplicates / background
-            if generated and audit.get("words"):
-                w = audit["words"]
-                if w["kind"] == "mismatch":
-                    with ui.column().classes(_SECTION):
-                        use["transcript"] = header("USE WHAT WAS SAID", False, "the audio doesn't match its script", ticked=False)
-                        ui.label("SCRIPT").classes(_LBL)
-                        ui.label(clip.transcript).classes("text-[#999] font-mono text-[11px] [overflow-wrap:anywhere]")
-                        ui.label("HEARD").classes(_LBL)
-                        ui.html("&nbsp;".join(
-                            f'<span style="color:{"#aaa" if kind == "same" else "#f59e0b"}">{html.escape(wd)}</span>'
-                            for wd, kind in K.diff_words(clip.transcript, w["heard"])
-                        ), sanitize=False).classes("font-mono text-[11px] [overflow-wrap:anywhere]")
-                        ctl["text"] = ui.textarea(value=w["heard"]).props("outlined dense dark autogrow").classes(
-                            "w-full font-mono text-[12px]")
-                        ui.label("Tick to keep the clip with a transcript that matches what is really said; "
-                                 "otherwise delete it.").classes("text-[#666] font-mono text-[10px]")
-                elif w["kind"] == "ok":
-                    with ui.column().classes(_SECTION_OK):
-                        header("SCRIPT", True, "", tickable=False)
-                        ui.label("Says exactly its script.").classes("text-[#666] font-mono text-[10px]")
-            if generated:
-                other = [i for i in audit["issues"] if i.startswith(("duplicate", "noisy"))]
-                with ui.column().classes(_SECTION if other else _SECTION_OK):
-                    header("DUPLICATES & BACKGROUND", not other, "; ".join(other), tickable=False)
-                    if not other:
-                        ui.label(f"Not a repeat of another script · speech is {audit['snr_db']:.0f} dB above the background.").classes(
-                            "text-[#666] font-mono text-[10px]")
-
-        # TRANSCRIPT (recordings and imports; a generated clip's text is its script) ---------
-        if "transcript" in sug:
-            r = sug["transcript"]
-            ok = not r["issues"]
-            suggestion = r.get("suggested", "")
-            with ui.column().classes(_SECTION_OK if ok else _SECTION):
-                use["transcript"] = header("TRANSCRIPT", ok, "; ".join(r["issues"]))
-                if ok:
-                    ui.label(f"Matches what Whisper hears ({r['wer']:.0%} of words differ).").classes(
-                        "text-[#666] font-mono text-[10px]")
-                    ctl["text"] = ui.textarea(value=clip.transcript).props("outlined dense dark autogrow").classes(
-                        "w-full font-mono text-[12px]")
-                    tick_on_edit(ctl["text"], "transcript")
-                else:
-                    if staging or not clip.transcript.strip():
-                        ui.label("Suggested by Whisper — adjust anything it got wrong").classes(_LBL)
-                    else:
-                        ui.label("YOURS").classes(_LBL)
-                        ui.label(clip.transcript).classes("text-[#999] font-mono text-[11px] [overflow-wrap:anywhere]")
-                        ui.label("WHISPER HEARS — edit before accepting").classes(_LBL)
-                        ui.html("&nbsp;".join(
-                            f'<span style="color:{"#aaa" if kind == "same" else "#f59e0b"}">{html.escape(w)}</span>'
-                            for w, kind in K.diff_words(clip.transcript, suggestion)
-                        ), sanitize=False).classes("font-mono text-[11px] [overflow-wrap:anywhere]")
-                    ctl["text"] = ui.textarea(value=suggestion).props("outlined dense dark autogrow").classes(
-                        "w-full font-mono text-[12px]")
-                if K.has_filler(clip.transcript):
-                    ui.label("Your text has “um”/“uh” that Whisper leaves out — keep them if they're real.").classes(
-                        "text-[#666] font-mono text-[10px]")
-
-        def fade_for(t1: float | None):
-            """Smooth edges for an inflated clip's cut, only inside the cushion past the words."""
-            tr = (audit or {}).get("trim") or sug.get("trim") or {}
-            if not generated or "speech_start" not in tr:
-                return None
-            fin = tr["fade"][0] if tr.get("fade") else 0.015
-            fout = tr["fade"][1] if tr.get("fade") else 0.06
-            end = t1 if t1 is not None else tr["duration"]
-            return (fin, max(min(fout, end - tr["speech_end"]), 0.005))
-
-        def audio_args() -> tuple[float, float, float | None, tuple]:
-            gain = (ctl["gain"].value or 0.0) if "volume" in use and use["volume"].value else 0.0
-            mute = tuple(rng for cb, rng in mute_boxes if cb.value)
-            if "trim" in use and use["trim"].value:
-                reg = ctl["region"]
-                if reg.start > 0.005 or reg.end < reg.duration - 0.005:      # the whole clip is not a trim
-                    return gain, reg.start, reg.end, mute
-            return gain, 0.0, None, mute
+        # every editable characteristic, as a section: open + ticked if there's a suggested change,
+        # collapsed (but editable) if not
+        ed = ClipEditor(clip, sug, staging=bool(staging))
 
         def accept():
-            gain, t0, t1, mute = audio_args()
-            text = (ctl["text"].value or "").strip() if "transcript" in use and use["transcript"].value else None
-            if "transcript" in use and use["transcript"].value and not text:
-                ui.notify("The transcript is empty — type one, or untick TRANSCRIPT", type="warning")
+            gain, t0, t1, mute = ed.audio_args()
+            text = ed.transcript()
+            if text == "":
+                ui.notify("The transcript is empty — type one, or untick it", type="warning")
                 return
             did = False
             cur = clips[key]
             try:
                 if gain or t0 > 0 or t1 is not None or mute:
                     new = K.apply_audio_fix(char_name, cur, gain_db=gain, trim_start=t0, trim_end=t1, mute=mute,
-                                            fade=fade_for(t1) if (t0 > 0 or t1 is not None) else None)
+                                            fade=ed.fade_for(t1) if (t0 > 0 or t1 is not None) else None)
                     if new.key != key:                       # mp3 -> wav changes the key
                         clips[new.key] = clips.pop(key)
                     clips[new.key] = cur = new
@@ -519,20 +365,19 @@ def open_qualify_dialog(char_name: str, on_done=lambda: None, staging: dict | No
                 return
             _advance("accepted" if did else "ignored")
 
+        def preview():
+            gain, t0, t1, mute = ed.audio_args()
+            _preview(key, gain, t0, t1, mute, fade=ed.fade_for(t1) if (t1 is not None or t0 > 0) else None)
+
         with ui.row().classes("w-full items-center gap-2 mt-2"):
             ui.button("ACCEPT", icon="check", on_click=accept).props("color=amber unelevated").classes(
                 "font-mono tracking-widest"
-            ).tooltip("Apply the ticked fixes to this clip")
+            ).tooltip("Apply the ticked sections to this clip")
             ui.button("IGNORE", icon="skip_next", on_click=lambda: _advance("ignored")).props(
                 "outline color=grey"
             ).classes("font-mono tracking-widest")
-            if "volume" in sug or "trim" in sug or audit is not None:
-                ui.button(
-                    "PREVIEW", icon="volume_up",
-                    on_click=lambda: _preview(key, *audio_args(), fade=fade_for(audio_args()[2]) if audio_args()[2] is not None or audio_args()[1] > 0 else None),
-                ).props("flat dense color=grey").classes("font-mono text-[10px]").tooltip(
-                    "Hear the clip with the ticked volume, trim and noise fixes applied"
-                )
+            ui.button("PREVIEW", icon="volume_up", on_click=preview).props("flat dense color=grey").classes(
+                "font-mono text-[10px]").tooltip("Hear the clip with the ticked volume, trim and slice changes applied")
             ui.space()
             if key != K.PRIMARY:
                 ui.button("DELETE CLIP", icon="delete_outline", on_click=lambda: _delete(key)).props(
