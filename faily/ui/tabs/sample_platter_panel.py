@@ -24,6 +24,7 @@ from faily.modules.inflation import load_script_bank
 from faily.modules.vc import BACKENDS
 from faily.ui import platter_palette as PP
 from faily.ui.components import bind_play, output_url, show_error
+from faily.ui.score_view import raw_text as _raw, score_bars
 
 _LBL = "text-[#555] font-mono text-[10px] tracking-widest"
 _DIM = "text-[#777] font-mono text-[10px]"
@@ -48,23 +49,6 @@ def _settings_text(cfg: dict) -> str:
         name = _SHORT.get(p["label"], p["label"].lower()[:5])
         return f"{name} {int(v) if p['step'] >= 1 else f'{v:g}'}"
     return f"{one(spec['param1'], cfg['p1'])} · {one(spec['param2'], cfg['p2'])}"
-
-
-def _raw(part: str, s: dict, t: dict, f: dict) -> str:
-    """What a part's score came from: this setup's value vs. the recordings'."""
-    def pair(key, unit, fmt="{:.1f}"):
-        a, b = s.get(key), t.get(key)
-        return f"{fmt.format(a) if a is not None else '?'} {unit} (recordings {fmt.format(b) if b is not None else '?'})"
-    return {
-        "clarity": f"{s.get('cer', '?')}% character errors (recordings {t.get('cer', '?')}% — shown, not a target)",
-        "match": f"spectrum match {f.get('voice_match', '?')}% (recordings vs themselves {t.get('match_ceiling', '?')}%)",
-        "melody": "pitch range " + pair("pitch_range", "st"),
-        "sibilance": "sibilance " + pair("sib", "dB under the vowels"),
-        "pitch": "median pitch " + pair("pitch", "Hz", "{:.0f}"),
-        "pace": pair("wps", "words/s", "{:.2f}"),
-        "creak": "creak " + pair("creak", "% of voiced frames"),
-        "accent": "accent markers vs the base voice on the accent sentence (see the ACCENT block)",
-    }.get(part, "")
 
 
 def _match_text(v: str, base_label: str) -> str:
@@ -483,20 +467,7 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
                     bind_play(b, url=output_url(p))
 
     def _bars(fit: dict, summary: dict):
-        t = state.get("target") or {}
-        with ui.grid(columns="14px 92px 1fr 34px").classes("w-full gap-x-2 gap-y-1 items-center"):
-            for k in SP.FIT_WEIGHTS:
-                w = _W[0].get(k, 0.0)
-                v = fit.get(k)
-                ui.element("div").style(f"width:12px;height:12px;border-radius:3px;background:{PP.PART_COLORS[k]};")
-                ui.label(SP.FIT_LABELS[k]).classes("text-[#bbb] font-mono text-[10px]").tooltip(SP.FIT_HELP[k])
-                with ui.element("div").classes("w-full").style(
-                        "height:10px;border-radius:4px;background:#1d1d1d;overflow:hidden;").tooltip(
-                        f"{_raw(k, summary, t, fit)} · counts {round(w * 100)}% of the overall"):
-                    if v:
-                        ui.element("div").style(f"height:100%;width:{max(0, min(100, v)):.0f}%;border-radius:4px;"
-                                                f"background:{PP.PART_COLORS[k]};")
-                ui.label("–" if v is None else f"{v:.0f}").classes("text-[#f0efec] font-mono text-[11px] text-right")
+        score_bars(fit, summary, state.get("target") or {}, _W[0])
 
     def _render_detail():
         detail_box.clear()

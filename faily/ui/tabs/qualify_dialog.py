@@ -19,12 +19,13 @@ from nicegui import run as ni_run, ui
 from faily.modules import qualify as K
 from faily.modules import inflation_audit as PA
 from faily.modules import autoqualify as AQ
+from faily.modules import sample_platter as SP
 from faily.modules.importer import commit_stage, discard_stage
 from faily.ui.components import bind_play, play_url, show_error
 from faily.ui.tabs.qualify_sections import ClipEditor
 
 _PASSES = ("volume", "trim", "transcript")
-_TITLES = {"volume": "VOLUME", "trim": "TRIM", "transcript": "TRANSCRIPT", "artifacts": "NOISES", "accent": "ACCENT"}
+_TITLES = {"volume": "VOLUME", "trim": "TRIM", "transcript": "TRANSCRIPT", "artifacts": "NOISES", "scores": "SCORES"}
 _PREVIEW_DIR = TMP_DIR / "qualify_preview"
 _LBL = "text-[#444] font-mono text-[10px] tracking-widest"
 
@@ -59,9 +60,14 @@ def _headline(suggestions: dict[str, dict], clip: K.Clip, staging: bool) -> str:
     pa = suggestions.get("artifacts")
     if pa:
         parts.extend(pa["issues"])
-    ac = suggestions.get("accent") or {}
-    if ac.get("flags"):
-        parts.append(f"accent: {len(ac['flags'])} marker{'s' if len(ac['flags']) != 1 else ''} flagged")
+    sc = suggestions.get("scores") or {}
+    if sc.get("inflated") and not sc.get("skipped"):
+        flags = (sc.get("accent") or {}).get("flags") or []
+        overall = (sc.get("fit") or {}).get("overall")
+        if overall is not None and overall < SP.CLIP_ATTENTION:
+            parts.append(f"low fit ({overall:.0f})")
+        if flags:
+            parts.append(f"accent: {len(flags)} marker{'s' if len(flags) != 1 else ''} flagged")
     tr = suggestions.get("transcript")
     if tr and tr["issues"]:
         if staging or not clip.transcript.strip():
@@ -74,8 +80,11 @@ def _headline(suggestions: dict[str, dict], clip: K.Clip, staging: bool) -> str:
 
 def _needs_attention(sug: dict[str, dict]) -> bool:
     for p, r in sug.items():
-        if p == "accent":
-            if r.get("flags"):
+        if p == "scores":
+            # recordings are scored for information only — they ARE the yardstick (and score low on clarity)
+            if r.get("inflated") and not r.get("skipped") and (
+                    (r.get("accent") or {}).get("flags")
+                    or ((r.get("fit") or {}).get("overall") is not None and r["fit"]["overall"] < SP.CLIP_ATTENTION)):
                 return True
             continue
         if p == "artifacts":
@@ -147,7 +156,7 @@ def open_qualify_dialog(char_name: str, on_done=lambda: None, staging: dict | No
         return
     has_inflated = any(c.source == "inflated" for c in clips.values())
     noun = (staging or {}).get("noun", "slices")
-    all_checks = _PASSES + ("artifacts", "accent")
+    all_checks = _PASSES + ("artifacts", "scores")
     by_clip: dict[str, dict[str, dict]] = {}       # clip key -> {pass: suggestion}
     queue: list[str] = []                          # clip keys in review order
     pos = [0]
@@ -446,9 +455,9 @@ def open_qualify_dialog(char_name: str, on_done=lambda: None, staging: dict | No
         want = scope.value if scope is not None else "both"
         keys = {k for k, c in clips.items()
                 if want == "both" or (c.source == "inflated") == (want == "inflated")}
-        generic = tuple(p for p in passes if p not in ("artifacts", "accent"))
+        generic = tuple(p for p in passes if p not in ("artifacts", "scores"))
         do_audit = "artifacts" in passes
-        do_accent = "accent" in passes
+        do_scores = "scores" in passes
         share = 0.5 if (generic and do_audit) else 1.0           # progress share of the generic checks
 
         def on_audit(i, n, name):
@@ -471,16 +480,16 @@ def open_qualify_dialog(char_name: str, on_done=lambda: None, staging: dict | No
                             if k in keys and c.source == "inflated" and c.transcript.strip()]
                 if inflated and not cancel[0]:
                     AQ.refine_audits(out["artifacts"], inflated, on_refine, cancel)
-            if do_accent and not cancel[0]:
-                # inflated clips only: the recordings ARE the target accent (and casual speech reduces the markers)
-                from faily.modules import accent as AC
-                todo = [(k, c.audio, c.transcript) for k, c in clips.items()
-                        if k in keys and c.source == "inflated" and c.transcript.strip()]
+            if do_scores and not cancel[0]:
+                # the sample platter's scores, per clip, against the recordings (accent: inflated clips only)
+                todo = [(k, c.audio, c.transcript, c.source == "inflated") for k, c in clips.items()
+                        if k in keys and c.transcript.strip()]
 
-                def on_accent(i, n, name):
+                def on_scores(i, n, name):
                     prog["frac"] = i / max(n, 1)
-                    prog["text"] = f"inflated clips: accent markers · {i + 1}/{n} · {name}"
-                out["accent"] = AC.audit_clips(todo, on_accent, cancel)
+                    prog["text"] = f"scores (clarity, voice, melody, accent…) · {i + 1}/{n} · {name}" + (
+                        "  (measures the recordings first)" if i == 0 else "")
+                out["scores"] = SP.score_clips(char_name, todo, on_scores, cancel)
             return out
 
 

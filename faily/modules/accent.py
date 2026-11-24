@@ -272,22 +272,32 @@ def check_clip(path: Path, text: str, ref_onnx: Path, ref_label: str, tmp_dir: P
         piper.infer(text, ref_onnx, ref_wav)
     mine, ref = summarize([measure_clip(path, text)]), summarize([measure_clip(ref_wav, text)])
     out = compare(mine, ref, ref_label)
+    out["score"] = score(mine, ref)["score"]
     out["ref_label"] = ref_label
     out["words"] = sorted(set(_words(text)) & _all_words())
     return out
+
+
+def reference_voice() -> tuple[Path, str] | None:
+    """(preview .onnx, label) of the TRAINING tab's base voice — the General American reference — or None."""
+    from faily.modules import piper
+    from faily.modules.sample_platter import base_voice_key
+
+    key = base_voice_key()
+    if key not in piper.BASE_VOICES or not piper.sample_ready(key):
+        return None
+    return piper.sample_onnx_path(key), piper.BASE_VOICES[key].get("label", key)
 
 
 def audit_clips(clips: list[tuple[str, Path, str]], on_progress=None, cancel: list | None = None) -> dict:
     """{key: check_clip result, or {"skipped": why}} for inflated clips, against the TRAINING tab's base
     voice (its preview model, rendered on the CPU). Clips whose script has no marker words are skipped."""
     from faily.core.paths import TMP_DIR
-    from faily.modules import piper
-    from faily.modules.sample_platter import base_voice_key
 
-    key = base_voice_key()
-    if key not in piper.BASE_VOICES or not piper.sample_ready(key):
+    ref = reference_voice()
+    if ref is None:
         return {k: {"skipped": "the base voice's preview model isn't downloaded"} for k, _, _ in clips}
-    onnx, label = piper.sample_onnx_path(key), piper.BASE_VOICES[key].get("label", key)
+    onnx, label = ref
     tmp = TMP_DIR / "accent_ref"
     out = {}
     for i, (k, path, text) in enumerate(clips):

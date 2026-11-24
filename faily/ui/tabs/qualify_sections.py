@@ -71,8 +71,8 @@ class ClipEditor:
         self._transcript()
         if self.generated and self.audit is not None:
             self._duplicates()
-        if self.generated and "accent" in self.sug:
-            self._accent()
+        if "scores" in self.sug:
+            self._scores()
 
     def _volume(self):
         r = self.sug.get("volume")
@@ -175,36 +175,64 @@ class ClipEditor:
             else:
                 ui.label("Nothing to apply here — delete the clip if it's a repeat or too noisy.").classes(_DIM)
 
-    def _accent(self):
-        """Information only: the clip's accent markers vs the base voice saying the same line."""
-        from faily.modules.accent import MARKERS
-        r = self.sug["accent"] or {}
+    def _scores(self):
+        """Information only: the sample platter's score rose for this one clip, against the recordings."""
+        from faily.modules import sample_platter as SP
+        from faily.ui import platter_palette as PP
+        from faily.ui.score_view import score_bars
+
+        r = self.sug["scores"] or {}
         if r.get("skipped"):
-            exp, _ = section("ACCENT", "unchecked", "", tickable=False)
+            exp, _ = section("SCORES", "unchecked", "", tickable=False)
             with exp:
-                ui.label(f"Not checked: {r['skipped']}.").classes(_DIM)
+                ui.label(f"Not scored: {r['skipped']}.").classes(_DIM)
             return
-        flags = r.get("flags") or []
-        exp, _ = section("ACCENT", "issue" if flags else "ok",
-                         f"{len(flags)} marker{'s' if len(flags) != 1 else ''} flagged" if flags else "", tickable=False)
+        f, acc = r.get("fit") or {}, r.get("accent") or {}
+        flags = acc.get("flags") or []
+        overall = f.get("overall")
+        low = r.get("inflated") and overall is not None and overall < SP.CLIP_ATTENTION
+        bits = ([f"overall {overall:.0f}"] if overall is not None else []) + (
+            [f"accent: {len(flags)} flagged"] if flags else [])
+        exp, _ = section("SCORES", "issue" if (r.get("inflated") and (low or flags)) else "ok",
+                         " · ".join(bits), tickable=False)
         with exp:
-            for f in flags:
-                ui.label("⚠ " + f).classes("text-amber-300 font-mono text-[10px] leading-snug")
-            with ui.grid(columns="96px 60px 60px").classes("gap-x-2 gap-y-0 items-center"):
-                for h in ("MARKER", "THIS CLIP", (r.get("ref_label") or "BASE").upper()[:8]):
-                    ui.label(h).classes("text-[#555] font-mono text-[9px] tracking-widest")
-                for k, m in MARKERS.items():
-                    row = (r.get("rows") or {}).get(k) or {}
-                    if row.get("value") is None and row.get("ref") is None:
-                        continue
-                    ui.label(m["label"]).classes(("text-amber-300" if row.get("flag") else "text-[#aaa]")
-                                                 + " font-mono text-[10px]").tooltip(m["what"])
-                    for v in (row.get("value"), row.get("ref")):
-                        ui.label("–" if v is None else f"{v:.0f}").classes("text-[#ddd] font-mono text-[10px]")
-            ui.label(f"Marker words in this line: {', '.join(w.lower() for w in r.get('words', []))}. Compared with "
-                     f"{r.get('ref_label', 'the base voice')} saying the same line (General American). One clip has only "
-                     "a few marker words, so a flag means “listen to those words”, not proof. Nothing to apply here — "
-                     "delete the clip if you hear it.").classes(_DIM + " leading-snug")
+            W = SP.current_weights()
+            with ui.row().classes("w-full items-start gap-4 flex-nowrap"):
+                ui.html(PP.rose_svg(f, 116, weights=W), sanitize=False).style("line-height:0")
+                with ui.column().classes("flex-grow min-w-0 gap-1"):
+                    score_bars(f, r.get("summary") or {}, r.get("target") or {}, W)
+            if r.get("issues"):
+                ui.label("⚠ " + "; ".join(r["issues"])).classes("text-amber-400 font-mono text-[10px]")
+            if r.get("inflated"):
+                self._accent_rows(acc)
+            else:
+                ui.label("A recording: scored for information — the recordings are the yardstick, so this shows how "
+                         "typical the clip is of them (no accent check: their accent is the target).").classes(_DIM + " leading-snug")
+            ui.label("The same scores as a sample platter node, measured on this one clip with your current weights. One "
+                     "clip is a small sample — melody, pace and accent swing more than over a platter's lines.").classes(
+                "text-[#555] font-mono text-[9px] leading-snug")
+
+    def _accent_rows(self, r: dict):
+        from faily.modules.accent import MARKERS
+        if r.get("skipped"):
+            ui.label(f"Accent not checked: {r['skipped']}.").classes(_DIM)
+            return
+        for f in r.get("flags") or []:
+            ui.label("⚠ " + f).classes("text-amber-300 font-mono text-[10px] leading-snug")
+        with ui.grid(columns="96px 60px 60px").classes("gap-x-2 gap-y-0 items-center"):
+            for h in ("ACCENT", "THIS CLIP", (r.get("ref_label") or "BASE").upper()[:8]):
+                ui.label(h).classes("text-[#555] font-mono text-[9px] tracking-widest")
+            for k, m in MARKERS.items():
+                row = (r.get("rows") or {}).get(k) or {}
+                if row.get("value") is None and row.get("ref") is None:
+                    continue
+                ui.label(m["label"]).classes(("text-amber-300" if row.get("flag") else "text-[#aaa]")
+                                             + " font-mono text-[10px]").tooltip(m["what"])
+                for v in (row.get("value"), row.get("ref")):
+                    ui.label("–" if v is None else f"{v:.0f}").classes("text-[#ddd] font-mono text-[10px]")
+        ui.label(f"Marker words in this line: {', '.join(w.lower() for w in r.get('words', []))} — compared with "
+                 f"{r.get('ref_label', 'the base voice')} saying the same line (General American).").classes(
+            _DIM + " leading-snug")
 
     @staticmethod
     def _diff(a: str, b: str):

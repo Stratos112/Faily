@@ -3070,20 +3070,26 @@ class TestQualifyEditorUi(Sandboxed):
         mouse("mousedown", 900); mouse("mouseup", 950)                           # not in NEW SLICE mode: ignored
         self.assertEqual(len(ed.ctl["slices"].ranges()), 1)
 
-    def test_inflated_clips_show_an_accent_section(self):
+    def test_every_clip_gets_the_platter_score_rose(self):
         audit = {"events": [], "mute": [], "issues": [], "snr_db": 30.0, "recommend_delete": False,
                  "words": {"kind": "ok", "heard": "x"}}
+        fit = {"clarity": 90.0, "match": 70.0, "melody": 40.0, "sibilance": 60.0, "pitch": 80.0, "pace": 50.0,
+               "creak": 100.0, "accent": 30.0, "overall": 64.0}
         acc = {"flags": ["“ten / when” sound like “tin / win” — the pin–pen merger (Southern / Appalachian)"],
-               "measured": 2, "ref_label": "Amy", "words": ["TEN", "IS"],
+               "measured": 2, "score": 30.0, "ref_label": "Amy", "words": ["TEN", "IS"],
                "rows": {"pinpen": {"value": 10.0, "ref": 250.0, "flag": "x"}, "price": {"value": None, "ref": None, "flag": None}}}
-        ed, client = self.render({"artifacts": audit, "accent": acc}, source="inflated")
+        sc = {"fit": fit, "summary": {"cer": 4.0}, "issues": [], "inflated": True, "accent": acc, "target": {}}
+        ed, client = self.render({"artifacts": audit, "scores": sc}, source="inflated")
         texts = " ".join(e.text for e in client.elements.values() if isinstance(getattr(e, "text", None), str))
-        for want in ("ACCENT", "1 marker flagged", "PIN–PEN", "Marker words in this line: ten, is"):
+        for want in ("SCORES", "overall 64 · accent: 1 flagged", "CLARITY", "ACCENT", "PIN–PEN",
+                     "Marker words in this line: ten, is"):
             self.assertIn(want, texts)
-        self.assertNotIn("accent", ed.use)                                   # information only: nothing to apply
-        ed2, client2 = self.render({"accent": acc})                         # a recording: no accent section
-        self.assertNotIn("Marker words in this line", " ".join(
-            e.text for e in client2.elements.values() if isinstance(getattr(e, "text", None), str)))
+        self.assertNotIn("scores", ed.use)                                  # information only: nothing to apply
+        rec = {**sc, "inflated": False, "accent": None, "fit": {**fit, "accent": None}}
+        ed2, client2 = self.render({"scores": rec})                         # a recording: scores, no accent check
+        t2 = " ".join(e.text for e in client2.elements.values() if isinstance(getattr(e, "text", None), str))
+        self.assertIn("A recording: scored for information", t2)
+        self.assertNotIn("Marker words in this line", t2)
 
     def test_found_noises_become_adjustable_slices(self):
         from faily.modules.inflation_audit import Event
@@ -3147,15 +3153,43 @@ class TestAccent(unittest.TestCase):
             got = self.A.audit_clips([("b", Path("x.wav"), "Nothing to see in this one.")])
         self.assertEqual(got["b"], {"skipped": "no marker words in this line"})
 
-    def test_qualify_headline_and_attention_include_accent_flags(self):
+    def test_qualify_headline_and_attention_follow_the_scores(self):
         from faily.ui.tabs import qualify_dialog as QD
         from faily.modules import qualify as K
         clip = K.Clip("x", Path("x.wav"), "Why would I buy it?", "inflated")
-        sug = {"accent": {"flags": ["the pin–pen merger"], "rows": {}, "measured": 3}}
-        self.assertIn("accent: 1 marker flagged", QD._headline(sug, clip, False))
-        self.assertTrue(QD._needs_attention(sug))
-        self.assertFalse(QD._needs_attention({"accent": {"flags": [], "rows": {}}}))
-        self.assertFalse(QD._needs_attention({"accent": {"skipped": "no marker words in this line"}}))
+        flagged = {"scores": {"inflated": True, "fit": {"overall": 80.0},
+                              "accent": {"flags": ["the pin–pen merger"], "rows": {}, "measured": 3}}}
+        self.assertIn("accent: 1 marker flagged", QD._headline(flagged, clip, False))
+        self.assertTrue(QD._needs_attention(flagged))
+        low = {"scores": {"inflated": True, "fit": {"overall": 31.0}, "accent": {"flags": []}}}
+        self.assertIn("low fit (31)", QD._headline(low, clip, False))
+        self.assertTrue(QD._needs_attention(low))
+        self.assertFalse(QD._needs_attention({"scores": {"inflated": True, "fit": {"overall": 80.0}, "accent": {"flags": []}}}))
+        recording = {"scores": {"inflated": False, "fit": {"overall": 20.0}, "accent": None}}
+        self.assertFalse(QD._needs_attention(recording))                  # the yardstick itself: information only
+        self.assertFalse(QD._needs_attention({"scores": {"skipped": "couldn't measure"}}))
+
+    def test_score_clips_measures_like_a_platter_node(self):
+        from faily.modules import sample_platter as SP
+        meas = {"ltas": list(np.linspace(-1, 1, 64)), "dur": 2.0, "words": 5, "pitch": 250.0, "pitch_range": 5.0,
+                "creak": 0.0, "cer": 4.0, "sib": -9.0, "clip_frac": 0.0}
+        target = {"ltas": list(np.linspace(-1, 1, 64)), "pitch": 250.0, "pitch_range": 5.0, "wps": 2.5, "sib": -9.0,
+                  "creak": 0.0, "cer": 30.0, "match_ceiling": 99.0}
+        with mock.patch.object(SP, "measure_clip", lambda p, t, with_clarity=True: dict(meas)), \
+                mock.patch.object(SP, "target_metrics", lambda c, use_cache=True: target), \
+                mock.patch.object(self.A, "reference_voice", lambda: (Path("ref.onnx"), "Amy")), \
+                mock.patch.object(self.A, "check_clip", lambda *a, **k: {"flags": [], "rows": {}, "measured": 4, "score": 40.0}):
+            got = SP.score_clips("alice", [("a", Path("a.wav"), "Why would I buy it?", True),
+                                           ("b", Path("b.wav"), "A real recording.", False)])
+        self.assertEqual(got["a"]["fit"]["accent"], 40.0)                 # inflated: accent scored
+        self.assertIsNone(got["b"]["accent"])                             # a recording: no accent
+        self.assertIsNone(got["b"]["fit"]["accent"])
+        self.assertGreater(got["b"]["fit"]["overall"], got["a"]["fit"]["overall"])   # the accent pulled a down
+        self.assertNotIn("ltas", got["a"]["summary"])
+        with mock.patch.object(SP, "measure_clip", mock.Mock(side_effect=RuntimeError("boom"))), \
+                mock.patch.object(SP, "target_metrics", lambda c, use_cache=True: target), \
+                mock.patch.object(self.A, "reference_voice", lambda: None):
+            self.assertIn("boom", SP.score_clips("alice", [("c", Path("c.wav"), "x y z", True)])["c"]["skipped"])
 
     def test_accent_score_counts_only_drift_toward_an_accent(self):
         same = self.A.score(self.ref(), self.ref())

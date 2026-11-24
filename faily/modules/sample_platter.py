@@ -1009,3 +1009,48 @@ def accent_check(cfg: dict, state: dict) -> dict | None:
         return None
     from faily.modules import accent
     return accent.compare(cfg["accent"], base["accent"], base.get("label") or "the base voice")
+
+
+
+# ── single clips (the qualify screen's SCORES section) ───────────────────────
+CLIP_ATTENTION = 50.0              # an inflated clip whose overall is under this comes up for review
+
+
+def score_clips(char_name: str, clips: list[tuple[str, Path, str, bool]], on_progress=None,
+                cancel: list | None = None) -> dict:
+    """{key: {"fit", "summary", "issues", "inflated", "accent"}} — each clip measured exactly like a platter
+    configuration (measure_clip -> summarize -> fit) against the character's recordings, with the current
+    weights. clips: (key, audio, transcript, inflated). Accent (vs the base voice saying the same words) only
+    for inflated clips; a recording's accent is the target. One clip is a small sample: melody, pace and
+    accent in particular swing more than they do over a platter's lines."""
+    from faily.core.paths import TMP_DIR
+    from faily.modules import accent
+
+    target = target_metrics(char_name)
+    W = current_weights()
+    ref = accent.reference_voice()
+    out = {}
+    for i, (key, path, text, inflated) in enumerate(clips):
+        if cancel and cancel[0]:
+            break
+        if on_progress:
+            on_progress(i, len(clips), Path(path).stem)
+        try:
+            m = measure_clip(Path(path), text)
+            flags = clip_flags(m)
+            acc = None
+            if inflated:
+                if ref is None:
+                    acc = {"skipped": "the base voice's preview model isn't downloaded"}
+                else:
+                    acc = accent.check_clip(Path(path), text, ref[0], ref[1], TMP_DIR / "accent_ref") or \
+                        {"skipped": "no marker words in this line"}
+            summ = summarize([m])
+            f = fit(summ, target, 0 if flags else 1, 1,
+                    accent={"score": acc.get("score")} if acc and not acc.get("skipped") else None, weights=W)
+            summ.pop("ltas", None)
+            out[key] = {"fit": f, "summary": summ, "issues": flags, "inflated": inflated, "accent": acc, "target": {
+                k: target.get(k) for k in ("pitch", "pitch_range", "wps", "sib", "creak", "cer", "match_ceiling")}}
+        except Exception as exc:                       # noqa: BLE001
+            out[key] = {"skipped": f"couldn't measure: {str(exc)[:160]}"}
+    return out
