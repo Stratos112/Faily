@@ -242,10 +242,16 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
                          "size": kid_px + 22, "kind": "centre", "rank": ranks.get(centre["id"]),
                          "up": (lambda b=b, c=centre: _step_out(b, c))}
             nodes.append({**cnode, "x": cx, "y": cy, "pinned": True})
-            for (x, y), c in zip(PP.ring_around(cx, cy, n, PP.ring_radius(len(shown), n)), kids):
-                nodes.append({"id": c["id"], "c": c, "label": _settings_text(c), "size": kid_px, "kind": "child",
-                              "rank": ranks.get(c["id"]), "x": x, "y": y})
+            ring = PP.ring_around(cx, cy, n + 1, PP.ring_radius(len(shown), n + 1))      # + the "add" bubble
+            for (x, y), c in zip(ring, kids):
+                nodes.append({"id": c["id"], "c": c, "label": _settings_text(c) + (" · custom" if SP.is_custom(c) else ""),
+                              "size": kid_px, "kind": "child", "rank": ranks.get(c["id"]), "x": x, "y": y,
+                              "remove": (lambda cid=c["id"]: _toggle(cid, False))})
                 links.append((cnode["id"], c["id"], "child"))
+            ax, ay = ring[-1]
+            nodes.append({"id": f"add:{b}", "kind": "add", "size": 38, "x": ax, "y": ay, "backend": b,
+                          "parent": centre["id"] if centre else None, "label": ""})
+            links.append((cnode["id"], f"add:{b}", "add"))
         base = state.get("base")
         if base and base.get("status") == "done":
             nodes.append({"id": "base", "c": {"id": "base", "fit": base.get("fit") or {}, "status": "done"},
@@ -264,11 +270,26 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
                 ui.label("Nothing sampled yet — choose what to sample above.").classes(
                     "absolute font-mono text-[12px] text-[#777]").style("left:50%;top:50%;transform:translate(-50%,-50%);")
             for nd in nodes:
+                if nd["kind"] == "add":
+                    _add_bubble(nd)
+                    continue
                 _dab(nd["c"], nd["x"], nd["y"], nd["size"], nd.get("rank"), label=nd["label"],
-                     centre=nd["kind"] == "centre", base=nd["kind"] == "base", up=nd.get("up"))
+                     centre=nd["kind"] == "centre", base=nd["kind"] == "base", up=nd.get("up"), remove=nd.get("remove"))
+
+    def _add_bubble(nd: dict):
+        b = nd["backend"]
+        with ui.element("div").classes(
+                "absolute flex items-center justify-center rounded-full cursor-pointer select-none "
+                "border border-dashed border-[#555] bg-[#121212] text-[#888] hover:text-[#f0efec] "
+                "hover:border-[#aaa] transition-colors").style(
+                f"left:{nd['x']:.2f}%;top:{nd['y']:.2f}%;width:{nd['size']}px;height:{nd['size']}px;"
+                "transform:translate(-50%,-50%);z-index:1;font-size:22px;line-height:1;").on(
+                "click", lambda b=b, par=nd["parent"]: _open_add(b, par)).tooltip(
+                f"Add a {BACKENDS[b]['label']} configuration with settings you choose"):
+            ui.label("+").classes("font-mono")
 
     def _dab(c: dict, x: float, y: float, size: int, rank: int | None, *, label: str = "",
-             centre: bool = False, base: bool = False, up=None):
+             centre: bool = False, base: bool = False, up=None, remove=None):
         """One node: the score glyph, its label under it, a #rank badge, ↑ on a re-centred cluster."""
         done = c.get("status") == "done"
         sel = _selected[0] == c["id"]
@@ -289,10 +310,16 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
                     "absolute font-mono text-[10px] font-bold px-1 rounded "
                     + ("bg-amber-500 text-black" if rank == 1 else "bg-[#222] text-[#bbb]")).style(
                     f"top:-2px;left:{max(6, 30 - size / 10):.0f}px;")
+            corner = f"position:absolute;top:-6px;right:{max(6, 30 - size / 10):.0f}px;"
             if up:
-                ui.button(icon="arrow_upward", on_click=up).props("round dense size=xs color=grey-8").style(
-                    f"position:absolute;top:-6px;right:{max(6, 30 - size / 10):.0f}px;").tooltip(
-                    "Step out — back to the level above")
+                btn = ui.button(icon="arrow_upward", on_click=up).props("round dense size=xs color=grey-8").style(
+                    corner).tooltip("Step out — back to the level above")
+                btn.on("click", js_handler="(e) => e.stopPropagation()")      # don't also select the node
+            if remove:
+                btn = ui.button(icon="close", on_click=remove).props("round dense size=xs color=grey-9").classes(
+                    "opacity-60 hover:opacity-100").style(corner).tooltip(
+                    "Take it off the graph (tick it in the list to bring it back)")
+                btn.on("click", js_handler="(e) => e.stopPropagation()")
 
     def _render_tree():
         tree_box.clear()
@@ -312,6 +339,8 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
                         "text-white font-mono text-[12px] flex-grow cursor-pointer").on(
                         "click", lambda b=b: _select(f"avg:{b}"))
                     ui.label("–" if avg["overall"] is None else f"avg {avg['overall']:.0f}").classes("text-[#999] font-mono text-[10px]")
+                    ui.button(icon="add", on_click=lambda b=b: _open_add(b, SP.focus_of(state, b))).props(
+                        "flat round dense size=xs color=grey-5").tooltip("Add a configuration with settings you choose")
                 _tree_level(b, None, 1, ranks, best)
 
     def _tree_level(backend: str, node: str | None, depth: int, ranks: dict, best: str | None):
@@ -324,7 +353,7 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
                                   + ("bg-[#1f1f1f]" if sel else "hover:bg-[#161616]")).style(f"padding-left:{depth * 14}px;"):
                 ui.checkbox(value=_on_palette(c["id"]),
                             on_change=lambda e, cid=c["id"]: _toggle(cid, e.value)).props("dense size=xs color=amber")
-                ui.label(("◎ " if focus == c["id"] else "") + _settings_text(c)).classes(
+                ui.label(("◎ " if focus == c["id"] else "") + _settings_text(c) + (" · custom" if SP.is_custom(c) else "")).classes(
                     "text-[#ccc] font-mono text-[10px] flex-grow cursor-pointer truncate").on(
                     "click", lambda cid=c["id"]: _select(cid)).tooltip(
                     "◎ = this backend's cluster is centred here" if focus == c["id"] else c["label"])
@@ -545,8 +574,8 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
         except RuntimeError:
             pass                                   # this panel's page is gone; the run continues
 
-    def _launch():
-        run = {"cancel": [False], "listeners": {_listener}, "state": state}
+    def _launch(listeners: set | None = None):
+        run = {"cancel": [False], "listeners": set(listeners) if listeners else {_listener}, "state": state}
         _RUNS[char_name] = run
 
         def emit(kind, info):
@@ -563,7 +592,13 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
                     pass
             finally:
                 _RUNS.pop(char_name, None)
-                stopped = run["cancel"][0]
+            stopped = run["cancel"][0]
+            if not stopped and any(c.get("status") == "pending" for c in state.get("configs", [])):
+                try:
+                    _launch(run["listeners"])                # added while it ran: sample those too
+                except RuntimeError:
+                    pass                                     # page gone; they stay pending (FINISH… picks them up)
+            else:
                 emit("end", {})
                 try:
                     _refresh_status("Stopped — FINISH THE UNSAMPLED CONFIGURATIONS to carry on." if stopped else "Done.")
@@ -615,6 +650,65 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
         SP.save_state(char_name, state)
         ui.notify(f"Sampling {len(new)} configurations around {cfg['label']}", timeout=3000)
         _launch()
+
+    def _open_add(backend: str, parent: str | None):
+        """NEW CONFIGURATION: any settings in the backend's ranges, sampled with the platter's lines."""
+        spec = BACKENDS[backend]
+        start = next((c for c in state.get("configs", []) if c["id"] == parent), None)
+        vals = [start["p1"] if start else spec["param1"]["default"], start["p2"] if start else spec["param2"]["default"]]
+        with ui.dialog() as dlg, ui.card().classes("bg-[#111] border border-[#333] gap-3 p-5").style("min-width:420px"):
+            ui.label(f"NEW CONFIGURATION — {spec['label']}").classes("text-white font-mono text-xs tracking-widest")
+            where = f"under {_settings_text(start)}" if start else "directly under the backend"
+            ui.label(f"Sampled with the same {len(state.get('lines') or [])} lines as the rest, then scored like them; "
+                     f"it joins the graph {where}.").classes(_DIM + " leading-snug")
+            for i, key in enumerate(("param1", "param2")):
+                p = spec[key]
+                fmt = "%d" if p["step"] >= 1 else "%.2f"
+                ui.label(p["label"]).classes("text-[#bbb] font-mono text-[10px] tracking-widest mt-1").tooltip(p["tooltip"])
+                with ui.row().classes("w-full items-center gap-3 flex-nowrap"):
+                    sl = ui.slider(min=p["min"], max=p["max"], step=p["step"], value=vals[i]).props(
+                        "color=amber label").classes("flex-grow")
+                    num = ui.number(value=vals[i], min=p["min"], max=p["max"], step=p["step"], format=fmt).props(
+                        "dense outlined dark").classes("w-24 font-mono")
+
+                    def from_slider(e, i=i, num=num):
+                        vals[i] = e.value
+                        if num.value != e.value:
+                            num.set_value(e.value)
+
+                    def from_number(e, i=i, sl=sl):
+                        if e.value is None:
+                            return
+                        vals[i] = e.value
+                        if sl.value != e.value:
+                            sl.set_value(e.value)
+                    sl.on_value_change(from_slider)
+                    num.on_value_change(from_number)
+                ui.label(f"range {p['min']:g} – {p['max']:g}" + (f" · now {vals[i]:g}" if start else "")).classes(
+                    "text-[#555] font-mono text-[9px]")
+
+            def go():
+                cfg, created = SP.custom_config(state, backend, vals[0], vals[1], parent)
+                SP.set_visible(state, cfg["id"], True)
+                _selected[0] = cfg["id"]
+                _save_view()
+                dlg.close()
+                if not created:
+                    ui.notify(f"Already sampled: {cfg['label']}", type="info")
+                    _render()
+                    return
+                ui.notify(f"Sampling {cfg['label']}", timeout=2500)
+                if char_name in _RUNS:
+                    _render()                               # the running sampler picks it up when it finishes
+                else:
+                    _launch()
+
+            with ui.row().classes("w-full justify-end gap-2 mt-2"):
+                ui.button("CANCEL", on_click=dlg.close).props("flat color=grey")
+                ui.button("SAMPLE IT", icon="science", on_click=go).props("color=amber unelevated").classes(
+                    "font-mono tracking-widest")
+        dlg.on("hide", dlg.delete)
+        dlg.open()
 
     def _stop():
         run = _RUNS.get(char_name)

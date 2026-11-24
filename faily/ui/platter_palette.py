@@ -209,6 +209,7 @@ def edges_svg(edges: list[tuple[tuple[float, float], tuple[float, float], str]])
         "lit": 'stroke="#c9c8c0" stroke-opacity="0.85" stroke-width="1.6"',
         "child": 'stroke="#6b6a64" stroke-opacity="0.55" stroke-width="1.1"',
         "base": 'stroke="#55546e" stroke-opacity="0.5" stroke-width="1" stroke-dasharray="4 4"',
+        "add": 'stroke="#4a4a46" stroke-opacity="0.5" stroke-width="1" stroke-dasharray="2 4"',
     }
     lines = "".join(
         f'<line x1="{a[0]:.2f}" y1="{a[1]:.2f}" x2="{b[0]:.2f}" y2="{b[1]:.2f}" {style[k]} '

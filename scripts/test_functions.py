@@ -3410,6 +3410,35 @@ class TestHubUi(Sandboxed):
                 and "absolute" in e.classes]
         self.assertEqual(len(dabs), 2)
         self.assertFalse(SP.is_visible(SP.load_state("alice"), cfg["id"]))   # remembered with the platter
+        boxes = [e for e in client.elements.values() if isinstance(e, ui.checkbox) and e.props.get("size") == "xs"]
+        boxes[1].value = True                                      # back on (the list was redrawn: fresh boxes)
+        self.assertTrue(SP.is_visible(SP.load_state("alice"), cfg["id"]))
+        # × on the node does the same as unticking it
+        from nicegui.events import handle_event
+        click = lambda el: [handle_event(l.handler, GenericEventArguments(sender=el, client=client, args={}))
+                            for l in list(el._event_listeners.values()) if l.type == "click"]
+        xbtn = next(e for e in client.elements.values() if isinstance(e, ui.button) and e.props.get("icon") == "close"
+                    and "opacity-60" in e.classes)                 # the node's ×, not the wizard's close button
+        click(xbtn)
+        self.assertFalse(SP.is_visible(SP.load_state("alice"), cfg["id"]))
+        # the + bubble opens NEW CONFIGURATION; SAMPLE IT adds a custom configuration (queued, since a run is "going")
+        from faily.ui.tabs import sample_platter_panel as PANEL
+        bubble = next(e for e in client.elements.values()
+                      if any(getattr(c, "text", "") == "+" for c in e.default_slot.children) and "border-dashed" in e.classes)
+        click(bubble)
+        nums = [e for e in client.elements.values() if isinstance(e, ui.number) and e.props.get("max") == 1.0]
+        nums[0].value = 0.05                                        # exaggeration, typed
+        PANEL._RUNS["alice"] = {"cancel": [False], "listeners": set(), "state": {}}
+        try:
+            click(next(e for e in client.elements.values() if isinstance(e, ui.button) and e.text == "SAMPLE IT"))
+        finally:
+            PANEL._RUNS.pop("alice", None)
+        st = SP.load_state("alice")
+        new = next(c for c in st["configs"] if c["id"] == "chatterbox~0.05~0.5")
+        self.assertEqual(new["status"], "pending")
+        self.assertTrue(SP.is_custom(new))
+        dabs = [e for e in client.elements.values() if isinstance(e, ui.column) and "cursor-pointer" in e.classes
+                and "absolute" in e.classes]                       # fresh: the graph has been redrawn since
         base_dab = next(d for d in dabs if any(getattr(c, "text", "") == "BASE · Amy" for c in d.descendants()))
         from nicegui.events import handle_event
         for l in list(base_dab._event_listeners.values()):       # the click redraws the palette
@@ -4280,6 +4309,21 @@ class TestSamplePlatter(Sandboxed):
         svg = PP.edges_svg([((10, 10), (20, 20), "lit"), ((10, 10), (30, 30), "child"), ((10, 10), (40, 40), "base")])
         self.assertEqual(svg.count("<line"), 3)
         self.assertLess(svg.index('x2="30.00"'), svg.index('x2="20.00"'))           # the lit edge is drawn on top
+
+    def test_custom_configurations_snap_hang_under_the_centre_and_never_duplicate(self):
+        st, a, kids, grandkids = self._tree_state()
+        c, made = self.SP.custom_config(st, "chatterbox", 0.07, 0.5, parent=a["id"])
+        self.assertTrue(made)
+        self.assertEqual((c["p1"], c["p2"], c["status"]), (0.05, 0.5, "pending"))      # snapped to the slider step
+        self.assertEqual(self.SP.parent_id(c), a["id"])
+        self.assertTrue(self.SP.is_custom(c))
+        self.assertIn(c["id"], [x["id"] for x in self.SP.children_of(st, "chatterbox", a["id"])])
+        again, made2 = self.SP.custom_config(st, "chatterbox", 0.05, 0.5)
+        self.assertFalse(made2)
+        self.assertIs(again, c)
+        top, _ = self.SP.custom_config(st, "f5_tts", 33, 9)                              # clamped into range
+        self.assertEqual((top["p1"], top["p2"]), (32, 2.0))
+        self.assertIsNone(self.SP.parent_id(top))
 
     def test_state_roundtrip_and_ranking(self):
         make_char("alice", refs=1)

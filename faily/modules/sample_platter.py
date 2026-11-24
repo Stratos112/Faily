@@ -763,9 +763,29 @@ def recipe(cfg: dict, base: dict | None, rec: dict, base_label: str = "the base 
 # state under "view" so the palette reopens as it was left.
 
 def parent_id(cfg: dict) -> str | None:
-    """The setup this one was refined from, or None for a grid setup (child of its backend)."""
+    """The configuration this one hangs under (refined from, or added by hand while the cluster was
+    centred on it), or None for one directly under its backend."""
     o = cfg.get("origin") or ""
-    return o.split(":", 1)[1] if o.startswith("refine:") else None
+    return o.split(":", 1)[1] if o.startswith(("refine:", "custom:")) and o.split(":", 1)[1] else None
+
+
+def is_custom(cfg: dict) -> bool:
+    return (cfg.get("origin") or "").startswith("custom")
+
+
+def custom_config(state: dict, backend: str, p1: float, p2: float, parent: str | None = None) -> tuple[dict, bool]:
+    """A configuration with hand-picked settings (snapped to the sliders' ranges and steps), added under
+    `parent` (None = directly under the backend) to be sampled with the platter's lines.
+    Returns (config, created) — an existing one with the same settings is returned instead of a copy."""
+    spec = BACKENDS[backend]
+    p1, p2 = _snap(spec["param1"], p1), _snap(spec["param2"], p2)
+    cid = config_id(backend, p1, p2)
+    existing = next((c for c in state.get("configs", []) if c["id"] == cid), None)
+    if existing is not None:
+        return existing, False
+    cfg = _config(backend, p1, p2, origin=f"custom:{parent or ''}")
+    state.setdefault("configs", []).append(cfg)
+    return cfg, True
 
 
 def children_of(state: dict, backend: str, node: str | None) -> list[dict]:
