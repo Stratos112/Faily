@@ -3070,6 +3070,21 @@ class TestQualifyEditorUi(Sandboxed):
         mouse("mousedown", 900); mouse("mouseup", 950)                           # not in NEW SLICE mode: ignored
         self.assertEqual(len(ed.ctl["slices"].ranges()), 1)
 
+    def test_inflated_clips_show_an_accent_section(self):
+        audit = {"events": [], "mute": [], "issues": [], "snr_db": 30.0, "recommend_delete": False,
+                 "words": {"kind": "ok", "heard": "x"}}
+        acc = {"flags": ["“ten / when” sound like “tin / win” — the pin–pen merger (Southern / Appalachian)"],
+               "measured": 2, "ref_label": "Amy", "words": ["TEN", "IS"],
+               "rows": {"pinpen": {"value": 10.0, "ref": 250.0, "flag": "x"}, "price": {"value": None, "ref": None, "flag": None}}}
+        ed, client = self.render({"artifacts": audit, "accent": acc}, source="inflated")
+        texts = " ".join(e.text for e in client.elements.values() if isinstance(getattr(e, "text", None), str))
+        for want in ("ACCENT", "1 marker flagged", "PIN–PEN", "Marker words in this line: ten, is"):
+            self.assertIn(want, texts)
+        self.assertNotIn("accent", ed.use)                                   # information only: nothing to apply
+        ed2, client2 = self.render({"accent": acc})                         # a recording: no accent section
+        self.assertNotIn("Marker words in this line", " ".join(
+            e.text for e in client2.elements.values() if isinstance(getattr(e, "text", None), str)))
+
     def test_found_noises_become_adjustable_slices(self):
         from faily.modules.inflation_audit import Event
         audit = {"events": [Event(1.0, 1.3, "breath", -20.0, "inside"), Event(2.5, 2.6, "click", -10.0, "inside")],
@@ -3110,6 +3125,63 @@ class TestAccent(unittest.TestCase):
         mild = self.A.compare(self.ref(price=450.0, face=560.0, r=600.0, pinpen=150.0, mouth=1750.0), self.ref())
         self.assertEqual(mild["flags"], [])                                # inside the normal spread of two voices
         self.assertEqual(self.A.compare(None, self.ref())["measured"], 0)
+
+    @regression("~13% of eg2's F5 clips were flagged from single-line noise (a -577 Hz 'glide'; the base voice's own "
+                "'I' gliding only 52 Hz on that line).",
+                "Keep accent.PLAUSIBLE (impossible values = not measured) and MIN_REF (skip a marker the reference doesn't show).")
+    def test_tracking_slips_and_weak_references_are_not_flagged(self):
+        slip = self.A.compare(self.ref(price=-577.0), self.ref(), "Amy")
+        self.assertEqual(slip["flags"], [])
+        self.assertIsNone(slip["rows"]["price"]["flag"])
+        weak = self.A.compare(self.ref(price=10.0), self.ref(price=52.0), "Amy")      # the reference barely glides
+        self.assertEqual(weak["flags"], [])
+        self.assertEqual(weak["measured"], 4)
+
+    def test_audit_skips_lines_without_markers_and_a_missing_base_voice(self):
+        from faily.modules import piper
+        with mock.patch.object(piper, "sample_ready", lambda k: False):
+            got = self.A.audit_clips([("a", Path("x.wav"), "Why would I buy it today?")])
+        self.assertIn("isn't downloaded", got["a"]["skipped"])
+        with mock.patch.object(piper, "sample_ready", lambda k: True), \
+                mock.patch.object(self.A, "check_clip", lambda *a, **k: None):
+            got = self.A.audit_clips([("b", Path("x.wav"), "Nothing to see in this one.")])
+        self.assertEqual(got["b"], {"skipped": "no marker words in this line"})
+
+    def test_qualify_headline_and_attention_include_accent_flags(self):
+        from faily.ui.tabs import qualify_dialog as QD
+        from faily.modules import qualify as K
+        clip = K.Clip("x", Path("x.wav"), "Why would I buy it?", "inflated")
+        sug = {"accent": {"flags": ["the pin–pen merger"], "rows": {}, "measured": 3}}
+        self.assertIn("accent: 1 marker flagged", QD._headline(sug, clip, False))
+        self.assertTrue(QD._needs_attention(sug))
+        self.assertFalse(QD._needs_attention({"accent": {"flags": [], "rows": {}}}))
+        self.assertFalse(QD._needs_attention({"accent": {"skipped": "no marker words in this line"}}))
+
+    def test_accent_score_counts_only_drift_toward_an_accent(self):
+        same = self.A.score(self.ref(), self.ref())
+        self.assertEqual(same["score"], 100.0)
+        more_american = self.A.score(self.ref(price=900.0, r=1000.0, pinpen=350.0, face=450.0, mouth=1500.0), self.ref())
+        self.assertEqual(more_american["score"], 100.0)                  # moving away from an accent costs nothing
+        at_flag = self.A.score(self.ref(pinpen=100.0), self.ref())       # ratio 0.4 = the flag line
+        self.assertAlmostEqual(at_flag["markers"]["pinpen"], 50.0, delta=0.5)
+        merged = self.A.score(self.ref(pinpen=-20.0, price=60.0), self.ref())
+        self.assertEqual((merged["markers"]["pinpen"], merged["markers"]["price"]), (0.0, 0.0))
+        self.assertAlmostEqual(merged["score"], 60.0)                    # 3 clean markers of 5
+        self.assertIsNone(self.A.score(None, self.ref())["score"])
+        self.assertNotIn("price", self.A.score(self.ref(), self.ref(price=40.0))["markers"])   # weak reference: skipped
+
+    def test_platter_fit_includes_accent_vs_the_base_voice(self):
+        from faily.modules import sample_platter as SP
+        st = SP.new_state("x", "quick", [SP._config("chatterbox", 0.3, 0.5)], [])
+        c = st["configs"][0]
+        c.update(status="done", clips=[{"line": 0, "path": "a.wav", "issues": []}], summary={"cer": 3.0},
+                 accent=self.ref(pinpen=-20.0))
+        st["base"] = {"accent": self.ref(), "label": "Amy"}
+        SP.refit(st)
+        self.assertEqual(c["fit"]["accent"], 80.0)                        # 4 clean markers, pin-pen merged
+        st["base"] = None
+        SP.refit(st)
+        self.assertIsNone(c["fit"]["accent"])                             # no reference: left out, not zeroed
 
     def test_pin_pen_is_the_gap_between_the_two_vowel_groups(self):
         got = self.A.summarize([{"pinpen": [700.0, 720.0], "kit": [500.0], "price": [], "face": [], "r": [], "mouth": []}])
@@ -3456,7 +3528,7 @@ class TestHubUi(Sandboxed):
                      "A MODEL TRAINED MOSTLY ON THESE CLIPS WOULD…", "WHO SHOULD TEACH EACH PART OF THE MODEL",
                      "SUGGESTED TRAINING", "Stage 1 — fresh from Amy", "Stage 2 — blend in the recordings (timbre only)",
                      "lock to Amy", "Flatter melody", "SKIP — CHOOSE BY HAND",
-                     "ACCENT", "1 of 5 markers flagged", "PIN–PEN", "Pick up an accent", "accent"):
+                     "ACCENT", "1 of 5 markers flagged", "PIN–PEN", "Pick up an accent"):
             self.assertIn(want, texts)
         # the palette: one dab per setup + the base voice; clicking a dab shows it in the detail panel
         from nicegui import ui
@@ -3485,6 +3557,27 @@ class TestHubUi(Sandboxed):
                     and "opacity-60" in e.classes)                 # the node's ×, not the wizard's close button
         click(xbtn)
         self.assertFalse(SP.is_visible(SP.load_state("alice"), cfg["id"]))
+        # the weights as lights: turning lights off frees them; lighting another row uses only free ones
+        from faily.core import settings as ST
+        before = SP.load_state("alice")["configs"][0]["fit"]["overall"]
+        L = SP.to_lights(SP.DEFAULT_WEIGHTS)
+        all_lights = lambda: [e for e in client.elements.values() if "rounded-full" in e.classes
+                              and e.style.get("width") == "11px"]
+        lights = all_lights()
+        self.assertEqual(len(lights), len(SP.FIT_WEIGHTS) * SP.LIGHTS)
+        order = list(SP.FIT_WEIGHTS)
+        def nth(cat, n):
+            return lights[order.index(cat) * SP.LIGHTS + n]
+        click(nth("clarity", 0))                                    # clarity off entirely: 4 lights free
+        self.assertEqual(ST.get_platter_weights()["clarity"], 0)
+        lights = all_lights()                                       # redrawn: fresh elements
+        click(nth("melody", SP.LIGHTS - 1))                         # ask melody for all 20: gets its 3 + the 4 free
+        saved = ST.get_platter_weights()
+        self.assertEqual((saved["melody"], sum(saved.values())), ((L["melody"] + L["clarity"]) * SP.LIGHT, 100))
+        self.assertNotEqual(SP.load_state("alice")["configs"][0]["fit"]["overall"], before)
+        reset = next(e for e in client.elements.values() if isinstance(e, ui.button) and e.text == "RESET")
+        click(reset)
+        self.assertIsNone(ST.get_platter_weights())
         # the + bubble opens NEW CONFIGURATION; SAMPLE IT adds a custom configuration (queued, since a run is "going")
         from faily.ui.tabs import sample_platter_panel as PANEL
         bubble = next(e for e in client.elements.values()
@@ -4223,13 +4316,17 @@ class TestSamplePlatter(Sandboxed):
         t = {"ltas": list(np.linspace(-1, 1, 64)), "match_ceiling": 99.0, "pitch": 250.0, "pitch_range": 5.0,
              "wps": 2.5, "sib": -8.0, "creak": 1.0, "cer": 30.0}
         same = {**t, "cer": 3.0}
-        f = self.SP.fit(same, t, ok=3, total=3)
+        f = self.SP.fit(same, t, ok=3, total=3, accent={"score": 100.0})
         for k in self.SP.FIT_WEIGHTS:
             self.assertGreaterEqual(f[k], 99, k)
         self.assertGreaterEqual(f["overall"], 99)
         flat = self.SP.fit({**same, "pitch_range": 2.5, "sib": 0.0, "creak": 25.0}, t, ok=3, total=3)
         self.assertLess(flat["melody"], 50); self.assertLess(flat["sibilance"], 25); self.assertLess(flat["creak"], 5)
         self.assertLess(flat["overall"], f["overall"])
+        self.assertEqual(f["usable"], 100.0)                              # reported, not weighted
+        self.assertNotIn("reliability", self.SP.FIT_WEIGHTS)
+        accented = self.SP.fit(same, t, ok=3, total=3, accent={"score": 40.0})
+        self.assertAlmostEqual(f["overall"] - accented["overall"], 0.15 * 60, delta=0.2)   # accent pulls the overall down
         sparse = self.SP.fit({"cer": 3.0}, {}, ok=0, total=0)            # missing parts are left out, not zeroed
         self.assertEqual(sparse["overall"], 100.0)
         self.assertAlmostEqual(sum(self.SP.FIT_WEIGHTS.values()), 1.0)
@@ -4283,6 +4380,41 @@ class TestSamplePlatter(Sandboxed):
         self.assertNotIn("Consonants", text)                     # clear clips: no pronunciation warning
         self.assertEqual([x["score"] for x in out], sorted(x["score"] for x in out))
         self.assertEqual(self.SP.inherits(t, self.SP.fit({**t, "cer": 3.0}, t, 3, 3), t), [])
+
+    def test_weights_are_twenty_lights_that_only_come_from_free_ones(self):
+        L = self.SP.to_lights(self.SP.DEFAULT_WEIGHTS)
+        self.assertEqual(sum(L.values()), self.SP.LIGHTS)
+        self.assertEqual({k: v * self.SP.LIGHT for k, v in L.items()}, self.SP.to_points(self.SP.DEFAULT_WEIGHTS))
+        same, capped = self.SP.set_level(L, "accent", L["accent"] + 2)           # all assigned: nothing to take
+        self.assertTrue(capped)
+        self.assertEqual(same, L)
+        freed, _ = self.SP.set_level(L, "clarity", 1)                            # turn three off…
+        more, capped = self.SP.set_level(freed, "accent", freed["accent"] + 5)   # …and only those three can go on
+        self.assertTrue(capped)
+        self.assertEqual(more["accent"], L["accent"] + 3)
+        self.assertEqual(sum(more.values()), self.SP.LIGHTS)
+        self.assertEqual({k: v for k, v in more.items() if k not in ("accent", "clarity")},
+                         {k: v for k, v in L.items() if k not in ("accent", "clarity")})   # nobody else touched
+        self.assertEqual(self.SP.to_lights({k: 0.0 for k in L}), {k: 0 for k in L})
+
+    def test_weights_setting_drives_the_fit(self):
+        from faily.core import settings as ST
+        self.assertEqual(self.SP.current_weights(), self.SP.DEFAULT_WEIGHTS)
+        ST.set_platter_weights({k: (100 if k == "accent" else 0) for k in self.SP.DEFAULT_WEIGHTS})
+        try:
+            w = self.SP.current_weights()
+            self.assertEqual(w["accent"], 1.0)
+            f = self.SP.fit({"cer": 3.0}, {}, 1, 1, accent={"score": 30.0})
+            self.assertEqual(f["overall"], 30.0)                          # only accent counts now
+            ST.set_platter_weights({k: 0 for k in self.SP.DEFAULT_WEIGHTS})
+            self.assertEqual(sum(self.SP.current_weights().values()), 0)          # all lights off: no weights…
+            self.assertIsNone(self.SP.fit({"cer": 3.0}, {}, 1, 1)["overall"])      # …so no overall, not the defaults
+            ST.set_platter_weights({"clarity": 30, "accent": 10})                   # 8 of 20 lights: the rest stay free
+            self.assertEqual(sum(self.SP.current_points().values()), 40)
+            self.assertAlmostEqual(self.SP.current_weights()["clarity"], 0.75)
+        finally:
+            ST.set_platter_weights(None)
+        self.assertEqual(self.SP.current_weights(), self.SP.DEFAULT_WEIGHTS)
 
     def _tree_state(self):
         st = self.SP.new_state("alice", "quick", self.SP.grid_configs("quick", ["chatterbox", "xtts_v2"]), [])

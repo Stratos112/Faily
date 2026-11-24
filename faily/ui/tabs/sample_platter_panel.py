@@ -63,7 +63,7 @@ def _raw(part: str, s: dict, t: dict, f: dict) -> str:
         "pitch": "median pitch " + pair("pitch", "Hz", "{:.0f}"),
         "pace": pair("wps", "words/s", "{:.2f}"),
         "creak": "creak " + pair("creak", "% of voiced frames"),
-        "reliability": "clips usable as training data",
+        "accent": "accent markers vs the base voice on the accent sentence (see the ACCENT block)",
     }.get(part, "")
 
 
@@ -82,6 +82,9 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
     _size = [state.get("size") or "quick"]
     _picked = {b: [True] for b in backends}
     _selected: list[str | None] = [None]          # a config id, or "base"
+    _W = [SP.current_weights()]                      # the category weights in use (fractions summing to 1)
+    if state:
+        SP.refit(state, _W[0])
 
     ui.label(
         "Each configuration speaks the same few lines in this character's voice and is scored against the character's "
@@ -300,15 +303,12 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
                 "click", lambda cid=c["id"]: _select(cid)) as dab:
             glow = ("box-shadow:0 0 0 2px #f0efec, 0 0 22px rgba(240,239,236,0.35);" if sel else
                     "box-shadow:0 0 0 1px #3d3d3a, 0 0 14px rgba(160,160,150,0.10);" if centre else "")
-            ui.html(PP.rose_svg(c.get("fit") or {}, size, pending=pending, dashed=base), sanitize=False).classes(
+            ui.html(PP.rose_svg(c.get("fit") or {}, size, pending=pending, dashed=base, weights=_W[0]),
+                    sanitize=False).classes(
                 "rounded-full transition-[filter] duration-150 group-hover:brightness-125").style(f"line-height:0;{glow}")
             ui.label(label).classes(("text-[#e8e7e2] text-[11px]" if (centre or sel) else "text-[#9a9990] text-[10px]")
                                     + " font-mono mt-1 text-center leading-tight group-hover:text-[#f0efec]")
-        acc = SP.accent_check(c, state) if c.get("accent") else None
         with dab:
-            if acc and acc["flags"]:
-                ui.label("accent").classes("absolute font-mono text-[9px] px-1 rounded bg-[#3a2a00] text-amber-300").style(
-                    f"top:{size - 14}px;left:{max(6, 30 - size / 10):.0f}px;").tooltip(" · ".join(acc["flags"]))
             if rank:
                 ui.label(f"#{rank}").classes(
                     "absolute font-mono text-[10px] font-bold px-1 rounded "
@@ -382,18 +382,85 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
         _render_tree()
 
     def _render_legend():
+        """The weights as lights: LIGHTS (20) lights of LIGHT (5) points to hand out. Each category has a row;
+        clicking an unlit light lights the row up to it (only as far as the unassigned lights allow), clicking a
+        lit one turns it and the ones above it off. Every click re-scores, re-ranks and redraws at once."""
         legend_box.clear()
+        lights = {k: v // SP.LIGHT for k, v in SP.current_points().items()}
+        free = SP.LIGHTS - sum(lights.values())
         with legend_box:
-            with ui.row().classes("w-full gap-x-4 gap-y-1 flex-wrap justify-center"):
-                for k, w in SP.FIT_WEIGHTS.items():
-                    with ui.row().classes("items-center gap-1").tooltip(SP.FIT_HELP[k]):
-                        ui.element("div").style(f"width:12px;height:12px;border-radius:3px;background:{PP.PART_COLORS[k]};")
-                        ui.label(f"{SP.FIT_LABELS[k].lower()} {round(w * 100)}%").classes("text-[#bbb] font-mono text-[10px]")
-            ui.label("How to read a node: each slice is one score; its width is how much that score counts toward the "
-                     "overall, and how far it reaches out is the score — stretched so weak scores sit close to the middle and strong "
-                     "ones near the edge (50 reaches a quarter of the way, 90 four fifths). The middle number is the overall "
-                     "fit. Click a node for the exact numbers.").classes(
-                "text-[#777] font-mono text-[10px] leading-snug text-center")
+            with ui.row().classes("w-full items-center gap-3"):
+                ui.label("SCORE WEIGHTS").classes(_LBL)
+                ui.label(f"{free} of {SP.LIGHTS} lights left" if free else f"all {SP.LIGHTS} lights assigned").classes(
+                    ("text-amber-400" if free else "text-[#888]") + " font-mono text-[10px]")
+                ui.label(f"each light = {SP.LIGHT} points of the overall fit").classes(
+                    "text-[#555] font-mono text-[9px] flex-grow")
+                changed = lights != SP.to_lights(SP.DEFAULT_WEIGHTS)
+                if not any(lights.values()):
+                    ui.label("no lights on — light some to rank the configurations").classes(
+                        "text-amber-400 font-mono text-[10px]")
+                ui.button("RESET", on_click=lambda: _set_points(None)).props(
+                    f"flat dense size=sm color={'amber' if changed else 'grey-7'}").tooltip("Back to the default split")
+            with ui.element("div").classes("w-full flex rounded overflow-hidden").style("height:20px;background:#1a1a1a;"):
+                for k in SP.FIT_WEIGHTS:
+                    if lights[k] <= 0:
+                        continue
+                    pts = lights[k] * SP.LIGHT
+                    with ui.element("div").classes("flex items-center justify-center overflow-hidden").style(
+                            f"width:{pts}%;background:{PP.PART_COLORS[k]};border-right:2px solid {PP.SURFACE};").tooltip(
+                            f"{SP.FIT_LABELS[k]}: {pts} points"):
+                        if pts >= 10:
+                            ui.label(f"{SP.FIT_LABELS[k].lower()} {pts}").classes(
+                                "font-mono text-[9px] text-[#0b0b0b] font-bold whitespace-nowrap")
+            with ui.grid(columns="14px 84px auto 28px").classes("w-full gap-x-2 gap-y-1 items-center mt-1"):
+                for k in SP.FIT_WEIGHTS:
+                    col = PP.PART_COLORS[k]
+                    ui.element("div").style(f"width:12px;height:12px;border-radius:3px;background:{col};")
+                    ui.label(SP.FIT_LABELS[k]).classes("text-[#bbb] font-mono text-[10px]").tooltip(SP.FIT_HELP[k])
+                    with ui.row().classes("gap-[3px] flex-nowrap items-center"):
+                        for n in range(SP.LIGHTS):
+                            lit = n < lights[k]
+                            reachable = lit or n < lights[k] + free
+                            ui.element("div").classes("cursor-pointer rounded-full transition-all").style(
+                                f"width:11px;height:11px;"
+                                + (f"background:{col};box-shadow:0 0 6px {col}aa;" if lit else
+                                   "background:#1c1c1c;border:1px solid " + ("#3a3a3a;" if reachable else "#232323;"))
+                            ).on("click", lambda k=k, n=n: _light(k, n)).tooltip(
+                                f"{SP.FIT_LABELS[k]}: {(n + 1) * SP.LIGHT} points" if not lit else
+                                f"turn off from here ({n * SP.LIGHT} points left on {SP.FIT_LABELS[k].lower()})")
+                    ui.label(str(lights[k] * SP.LIGHT)).classes("text-[#f0efec] font-mono text-[10px] text-right")
+            ui.label("How to read a node: each slice is one category; its width is its share of the lights, and how far "
+                     "it reaches out is the score — stretched so weak scores sit close to the middle and strong ones near "
+                     "the edge (50 reaches a quarter of the way, 90 four fifths). The middle number is the overall fit. "
+                     "Click a node for the exact numbers.").classes(
+                "text-[#777] font-mono text-[10px] leading-snug text-center mt-1")
+
+    def _light(key: str, n: int):
+        lights = {k: v // SP.LIGHT for k, v in SP.current_points().items()}
+        if n < lights[key]:
+            new, capped = SP.set_level(lights, key, n)            # a lit light: it and the ones above go off
+        else:
+            new, capped = SP.set_level(lights, key, n + 1)        # an unlit one: light up to it
+            if capped:
+                left = SP.LIGHTS - sum(lights.values())
+                ui.notify(f"All {SP.LIGHTS} lights are assigned — turn some off on another category first"
+                          if not left else f"Only {left} light{'s' if left != 1 else ''} left — lit as far as they go",
+                          type="warning", timeout=2500)
+        if new != lights:
+            _set_points({k: v * SP.LIGHT for k, v in new.items()})
+
+    def _set_points(points: dict | None):
+        """Save a new split (None = defaults), re-score everything with it and redraw."""
+        try:
+            from faily.core.settings import set_platter_weights
+            set_platter_weights(points)
+        except OSError:
+            pass
+        _W[0] = SP.current_weights()
+        if state:
+            SP.refit(state, _W[0])
+            _save_view()
+        _render()
 
     # ── the detail panel ─────────────────────────────────────────────────────
     def _play_buttons(clips: list[dict]):
@@ -418,7 +485,8 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
     def _bars(fit: dict, summary: dict):
         t = state.get("target") or {}
         with ui.grid(columns="14px 92px 1fr 34px").classes("w-full gap-x-2 gap-y-1 items-center"):
-            for k, w in SP.FIT_WEIGHTS.items():
+            for k in SP.FIT_WEIGHTS:
+                w = _W[0].get(k, 0.0)
                 v = fit.get(k)
                 ui.element("div").style(f"width:12px;height:12px;border-radius:3px;background:{PP.PART_COLORS[k]};")
                 ui.label(SP.FIT_LABELS[k]).classes("text-[#bbb] font-mono text-[10px]").tooltip(SP.FIT_HELP[k])
@@ -476,6 +544,11 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
                     with ui.column().classes("gap-0 items-end"):
                         ui.label(f"{f.get('overall', 0):.0f}").classes("text-[#f0efec] font-mono text-[28px] font-bold leading-none")
                         ui.label("overall fit").classes("text-[#777] font-mono text-[9px]")
+                        if f.get("usable") is not None:
+                            ok, total = SP._usable(c)
+                            ui.label(f"{ok}/{total} clips usable").classes(
+                                ("text-[#777]" if ok == total else "text-amber-400") + " font-mono text-[9px]").tooltip(
+                                "Clips fit for training: generated, said the line, sane pace, no real clipping")
             if c.get("status") != "done":
                 ui.label({"pending": "Waiting to be sampled.", "running": "Sampling now…"}.get(
                     c.get("status"), c.get("error", "Failed."))).classes(_DIM)

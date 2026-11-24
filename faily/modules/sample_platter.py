@@ -62,14 +62,79 @@ GRIDS: dict[str, dict[str, list[tuple[float, float]]]] = {
 }
 
 # How much each part counts in the overall fit (they sum to 1). Clarity and voice match are what
-# a Piper voice can least recover from; melody is what every F5-trained eg2 model lacked.
+# a Piper voice can least recover from; melody is what every F5-trained eg2 model lacked; accent is
+# what the user hears first in Chatterbox / XTTS clips (Southern / Appalachian vowels). Eight parts
+# = the eight validated glyph colours: "usable" (share of clips fit for training, nearly always
+# 100) is shown beside the score instead of being a ninth part.
 FIT_WEIGHTS = {
-    "clarity": 0.25, "match": 0.20, "melody": 0.20,
-    "sibilance": 0.10, "pitch": 0.08, "pace": 0.08, "creak": 0.04, "reliability": 0.05,
+    "clarity": 0.20, "match": 0.20, "melody": 0.15,
+    "sibilance": 0.10, "pitch": 0.10, "pace": 0.05, "creak": 0.05, "accent": 0.15,
 }
+DEFAULT_WEIGHTS = dict(FIT_WEIGHTS)
+
+
+def current_points() -> dict[str, int]:
+    """The user's split of the 100 points (the platter's lights, saved in Settings), or the defaults.
+    It may add up to less than 100 while lights are being moved around."""
+    try:
+        from faily.core.settings import get_platter_weights
+        pts = get_platter_weights()
+    except Exception:                          # noqa: BLE001
+        pts = None
+    if pts is None:
+        return to_points(DEFAULT_WEIGHTS)
+    return {k: max(0, int(pts.get(k, 0) or 0)) for k in DEFAULT_WEIGHTS}
+
+
+def current_weights() -> dict:
+    """The weights in use, as fractions of the points handed out (all 0 if no light is on — the overall
+    is then left blank rather than silently falling back to the defaults)."""
+    pts = current_points()
+    total = sum(pts.values())
+    return {k: v / total for k, v in pts.items()} if total > 0 else {k: 0.0 for k in DEFAULT_WEIGHTS}
+
+
+def to_points(weights: dict) -> dict[str, int]:
+    """Fractions -> whole points summing to exactly 100 (largest remainder)."""
+    raw = {k: max(0.0, weights.get(k, 0.0)) for k in DEFAULT_WEIGHTS}
+    total = sum(raw.values()) or 1.0
+    exact = {k: 100 * v / total for k, v in raw.items()}
+    pts = {k: int(v) for k, v in exact.items()}
+    for k in sorted(exact, key=lambda k: -(exact[k] - pts[k]))[: 100 - sum(pts.values())]:
+        pts[k] += 1
+    return pts
+
+
+LIGHT = 5                          # points per light
+LIGHTS = 100 // LIGHT              # lights to hand out (20)
+
+
+def to_lights(weights: dict) -> dict[str, int]:
+    """Fractions -> whole lights summing to exactly LIGHTS (largest remainder); all 0 stays all 0."""
+    raw = {k: max(0.0, weights.get(k, 0.0)) for k in DEFAULT_WEIGHTS}
+    total = sum(raw.values())
+    if total <= 0:
+        return {k: 0 for k in DEFAULT_WEIGHTS}
+    exact = {k: LIGHTS * v / total for k, v in raw.items()}
+    out = {k: int(v) for k, v in exact.items()}
+    for k in sorted(exact, key=lambda k: -(exact[k] - out[k]))[: LIGHTS - sum(out.values())]:
+        out[k] += 1
+    return out
+
+
+def set_level(lights: dict[str, int], key: str, level: int) -> tuple[dict[str, int], bool]:
+    """Set one category to `level` lights, but only as far as the unassigned lights allow — turning
+    lights on never takes them from another category. Returns (new lights, whether it was capped)."""
+    level = max(0, min(LIGHTS, int(level)))
+    free = LIGHTS - sum(lights.values())
+    have = lights.get(key, 0)
+    new = min(level, have + free)
+    return {**lights, key: new}, new < level
+
+
 FIT_LABELS = {
     "clarity": "CLARITY", "match": "VOICE", "melody": "MELODY", "sibilance": "SIBILANCE",
-    "pitch": "PITCH", "pace": "PACE", "creak": "SMOOTH", "reliability": "RELIABLE",
+    "pitch": "PITCH", "pace": "PACE", "creak": "SMOOTH", "accent": "ACCENT",
 }
 FIT_HELP = {
     "clarity": "How crisply the words come through, from a recognizer with no language model "
@@ -85,8 +150,10 @@ FIT_HELP = {
             "generated lines to run a little faster).",
     "creak": "Share of voiced sound far below the voice's own pitch (creak / vocal fry, or a "
              "rumble the pitch tracker locks onto), vs. the recordings.",
-    "reliability": "Share of clips usable as training data: generated, said the line, sane pace, no "
-                   "real clipping.",
+    "accent": "Accent drift on the accent sentence: five vowel / r markers (the flat “I”, “day” toward "
+              "“die”, a dropped r, “ten” like “tin”, “how” like “haow”) vs the base voice saying the same "
+              "sentence — General American. Only movement toward an accent costs; 100 = within the normal "
+              "spread of two American voices, 50 = at the flag line.",
 }
 CREAK_BELOW = 0.6                  # voiced frames under this x the clip's median pitch count as creak
 RANGE_BAND = (0.6, 1.8)            # pitch range is taken on frames within this x the median
@@ -364,9 +431,12 @@ def _closeness(diff: float, scale: float) -> float:
     return round(100 * math.exp(-abs(diff) / scale), 1)
 
 
-def fit(summary: dict, target: dict, ok: int, total: int) -> dict:
+def fit(summary: dict, target: dict, ok: int, total: int, accent: dict | None = None,
+        weights: dict | None = None) -> dict:
     """0-100 per part (100 = indistinguishable from the recordings on that measure, or perfectly
-    clear) and their weighted overall. A part without data is left out of the overall."""
+    clear) and their weighted overall. A part without data is left out of the overall. `accent` is
+    accent.score() of the configuration vs the base voice; "usable" (share of clips fit for
+    training) is reported but not weighted."""
     from faily.modules import voice_metrics as VM
 
     parts: dict[str, float | None] = dict.fromkeys(FIT_WEIGHTS)
@@ -386,13 +456,44 @@ def fit(summary: dict, target: dict, ok: int, total: int) -> dict:
         parts["pace"] = _closeness(math.log(summary["wps"] / target["wps"]), 0.35)
     if summary.get("creak") is not None and target.get("creak") is not None:
         parts["creak"] = _closeness(max(0.0, summary["creak"] - target["creak"]), 6.0)    # only extra creak costs
-    if total:
-        parts["reliability"] = round(100 * ok / total, 1)
+    if accent and accent.get("score") is not None:
+        parts["accent"] = accent["score"]
+    W = weights or current_weights()
     have = {k: v for k, v in parts.items() if v is not None}
-    w = sum(FIT_WEIGHTS[k] for k in have)
-    parts["overall"] = round(sum(FIT_WEIGHTS[k] * v for k, v in have.items()) / w, 1) if w else None
+    w = sum(W.get(k, 0.0) for k in have)
+    parts["overall"] = round(sum(W.get(k, 0.0) * v for k, v in have.items()) / w, 1) if w else None
     parts["voice_match"] = m
+    parts["usable"] = round(100 * ok / total, 1) if total else None
     return parts
+
+
+def _usable(cfg: dict) -> tuple[int, int]:
+    clips = cfg.get("clips") or []
+    return sum(1 for c in clips if c.get("path") and not c.get("issues")), len(clips)
+
+
+def config_accent(cfg: dict, state: dict) -> dict | None:
+    """accent.score() of a configuration vs the base voice (None if either wasn't measured)."""
+    base = state.get("base") or {}
+    if not cfg.get("accent") or not base.get("accent"):
+        return None
+    from faily.modules import accent
+    return accent.score(cfg["accent"], base["accent"])
+
+
+def refit(state: dict, weights: dict | None = None) -> None:
+    """Recompute every finished configuration's fit from what was measured (its summary, clips and accent
+    markers) — after the weights change, or once the base voice's accent reference exists."""
+    target = state.get("target") or {}
+    W = weights or current_weights()
+    for c in state.get("configs", []):
+        if c.get("status") == "done" and c.get("summary"):
+            ok, total = _usable(c)
+            c["fit"] = fit(c["summary"], target, ok, total, accent=config_accent(c, state), weights=W)
+    base = state.get("base") or {}
+    if base.get("status") == "done" and base.get("summary"):
+        ok, total = _usable(base)
+        base["fit"] = fit(base["summary"], target, ok, total, weights=W)
 
 
 # ── state on disk ────────────────────────────────────────────────────────────
@@ -431,6 +532,7 @@ def load_state(char_name: str) -> dict | None:
     for c in st.get("configs", []):
         if c.get("status") == "running":
             c["status"] = "pending"       # interrupted mid-setup: it runs again next time
+    refit(st)                             # scores always follow the current weights
     return st
 
 
@@ -554,9 +656,9 @@ async def run(
                     shutil.rmtree(cdir, ignore_errors=True)
                     break
                 summ = summarize(measures)
-                cfg["fit"] = fit(summ, state["target"], ok, len(lines))
-                cfg["summary"] = summ               # keeps its spectrum (ltas), so a changed target can re-fit it
                 cfg["accent"] = _accent_summary(accents)
+                cfg["fit"] = fit(summ, state["target"], ok, len(lines), accent=config_accent(cfg, state))
+                cfg["summary"] = summ               # keeps its spectrum (ltas), so a changed target can re-fit it
                 cfg["gen_seconds_per_clip"] = round(float(np.median(gen_times)), 1) if gen_times else None
                 cfg["status"] = "done" if measures else "error"
                 if not measures:
@@ -680,7 +782,7 @@ TEACH_MARGIN = 5.0                 # a source must beat locking (the base voice)
 WEAK_TEACHER = 50.0                # a part whose best teacher scores under this will carry that teacher's flaws
 
 ASPECT_PARTS = {
-    "pronunciation": ("clarity",),
+    "pronunciation": ("clarity", "accent"),
     "rhythm": ("melody", "pace", "creak"),
     "timbre": ("match", "sibilance", "creak", "pitch"),
 }

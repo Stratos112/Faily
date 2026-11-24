@@ -71,6 +71,8 @@ class ClipEditor:
         self._transcript()
         if self.generated and self.audit is not None:
             self._duplicates()
+        if self.generated and "accent" in self.sug:
+            self._accent()
 
     def _volume(self):
         r = self.sug.get("volume")
@@ -172,6 +174,37 @@ class ClipEditor:
                          "background.").classes(_DIM)
             else:
                 ui.label("Nothing to apply here — delete the clip if it's a repeat or too noisy.").classes(_DIM)
+
+    def _accent(self):
+        """Information only: the clip's accent markers vs the base voice saying the same line."""
+        from faily.modules.accent import MARKERS
+        r = self.sug["accent"] or {}
+        if r.get("skipped"):
+            exp, _ = section("ACCENT", "unchecked", "", tickable=False)
+            with exp:
+                ui.label(f"Not checked: {r['skipped']}.").classes(_DIM)
+            return
+        flags = r.get("flags") or []
+        exp, _ = section("ACCENT", "issue" if flags else "ok",
+                         f"{len(flags)} marker{'s' if len(flags) != 1 else ''} flagged" if flags else "", tickable=False)
+        with exp:
+            for f in flags:
+                ui.label("⚠ " + f).classes("text-amber-300 font-mono text-[10px] leading-snug")
+            with ui.grid(columns="96px 60px 60px").classes("gap-x-2 gap-y-0 items-center"):
+                for h in ("MARKER", "THIS CLIP", (r.get("ref_label") or "BASE").upper()[:8]):
+                    ui.label(h).classes("text-[#555] font-mono text-[9px] tracking-widest")
+                for k, m in MARKERS.items():
+                    row = (r.get("rows") or {}).get(k) or {}
+                    if row.get("value") is None and row.get("ref") is None:
+                        continue
+                    ui.label(m["label"]).classes(("text-amber-300" if row.get("flag") else "text-[#aaa]")
+                                                 + " font-mono text-[10px]").tooltip(m["what"])
+                    for v in (row.get("value"), row.get("ref")):
+                        ui.label("–" if v is None else f"{v:.0f}").classes("text-[#ddd] font-mono text-[10px]")
+            ui.label(f"Marker words in this line: {', '.join(w.lower() for w in r.get('words', []))}. Compared with "
+                     f"{r.get('ref_label', 'the base voice')} saying the same line (General American). One clip has only "
+                     "a few marker words, so a flag means “listen to those words”, not proof. Nothing to apply here — "
+                     "delete the clip if you hear it.").classes(_DIM + " leading-snug")
 
     @staticmethod
     def _diff(a: str, b: str):

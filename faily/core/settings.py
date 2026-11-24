@@ -38,6 +38,9 @@ _DEFAULTS: dict = {
     # Which clips zero-shot generation (SPEAK / TUNE) clones from: "all" = recordings plus
     # inflated clips (more stable), "live" = the real recordings only (more authentic).
     "zero_shot_reference": "all",
+    # Sample platter: how many of 100 points each score category gets ({category: points}).
+    # None = the defaults in modules/sample_platter.DEFAULT_WEIGHTS.
+    "platter_weights": None,
 }
 
 
@@ -106,3 +109,14 @@ def set_piper_match(aspect: str, choice: str) -> None:
     save_settings(data)
 
 
+
+
+def get_platter_weights() -> dict | None:
+    w = load_settings().get("platter_weights")
+    return dict(w) if isinstance(w, dict) else None
+
+
+def set_platter_weights(points: dict | None) -> None:
+    data = load_settings()
+    data["platter_weights"] = {k: int(v) for k, v in points.items()} if points else None
+    save_settings(data)

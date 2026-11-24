@@ -194,6 +194,15 @@ def baseline(clips: list[tuple[Path, str]]) -> dict:
 
 # ── comparing ────────────────────────────────────────────────────────────────
 
+# A marker is only compared when the reference clearly shows it (on some lines the base voice's own
+# "I" barely glides) and the value is one a real voice can produce (a -500 Hz "glide" is a formant
+# tracking slip, not an accent). Without these, ~13% of eg2's F5 clips — a backend that measures clean
+# on the platter — were flagged from single-line noise.
+MIN_REF = {"price": 100.0, "pinpen": 80.0, "r": 150.0}
+PLAUSIBLE = {"price": (-150.0, 1500.0), "face": (250.0, 1200.0), "r": (-150.0, 1600.0),
+             "pinpen": (-150.0, 600.0), "mouth": (900.0, 2800.0)}
+
+
 def compare(acc: dict | None, ref: dict | None, ref_label: str = "the base voice") -> dict:
     """How a configuration's markers differ from a reference (normally the base voice speaking the same
     MARKER_LINE: General American, same words, read the same way). {"flags": [text], "measured": how
@@ -209,8 +218,13 @@ def compare(acc: dict | None, ref: dict | None, ref_label: str = "the base voice
         v = ((acc or {}).get(k) or {}).get("value")
         r = ((ref or {}).get(k) or {}).get("value")
         row = {"value": v, "ref": r, "flag": None}
+        lo, hi = PLAUSIBLE[k]
+        if v is not None and not lo <= v <= hi:
+            v = None                                       # a tracking slip: treat as not measured
+        if r is not None and (not lo <= r <= hi or r < MIN_REF.get(k, -1e9)):
+            r = None                                       # the reference doesn't show this marker clearly
         if v is not None and r is not None:
-            if k == "price" and r > 50:
+            if k == "price":
                 if ratio_close(v, r) < 0.5:
                     row["flag"] = (f"“I / my / why” barely glide ({v:.0f} Hz vs {r:.0f} for {ref_label}) — a flat "
                                    "“ah” (Southern / Appalachian)")
@@ -219,11 +233,11 @@ def compare(acc: dict | None, ref: dict | None, ref_label: str = "the base voice
                 if d > 90:
                     row["flag"] = (f"“day / say” start {d:.0f} Hz more open than {ref_label}'s — toward “die” "
                                    "(Australian, or the Southern vowel shift)")
-            elif k == "r" and r > 50:
+            elif k == "r":
                 if ratio_close(v, r) < 0.5:
                     row["flag"] = (f"the r in “car / far / here” is weak ({v:.0f} Hz dip vs {r:.0f} for {ref_label}) "
                                    "— dropped r (Australian / British)")
-            elif k == "pinpen" and r > 40:
+            elif k == "pinpen":
                 if ratio_close(max(v, 1.0), r) < 0.4:
                     row["flag"] = (f"“ten / when” sound like “tin / win” (vowel gap {v:.0f} Hz vs {r:.0f} for "
                                    f"{ref_label}) — the pin–pen merger (Southern / Appalachian)")
@@ -237,3 +251,89 @@ def compare(acc: dict | None, ref: dict | None, ref_label: str = "the base voice
             flags.append(row["flag"])
         rows[k] = row
     return {"flags": flags, "measured": measured, "rows": rows}
+
+
+# ── single clips (the qualify screen) ────────────────────────────────────────
+
+def has_markers(text: str) -> bool:
+    return bool(set(_words(text)) & _all_words())
+
+
+def check_clip(path: Path, text: str, ref_onnx: Path, ref_label: str, tmp_dir: Path) -> dict | None:
+    """One clip's accent flags vs the base voice saying the same text. None if the text has no marker
+    words. A single clip has only a few marker words, so its flags are noisier than a platter's."""
+    from faily.modules import piper
+
+    if not has_markers(text):
+        return None
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    ref_wav = tmp_dir / f"ref_{abs(hash(text)) % 10**10}.wav"
+    if not ref_wav.exists():
+        piper.infer(text, ref_onnx, ref_wav)
+    mine, ref = summarize([measure_clip(path, text)]), summarize([measure_clip(ref_wav, text)])
+    out = compare(mine, ref, ref_label)
+    out["ref_label"] = ref_label
+    out["words"] = sorted(set(_words(text)) & _all_words())
+    return out
+
+
+def audit_clips(clips: list[tuple[str, Path, str]], on_progress=None, cancel: list | None = None) -> dict:
+    """{key: check_clip result, or {"skipped": why}} for inflated clips, against the TRAINING tab's base
+    voice (its preview model, rendered on the CPU). Clips whose script has no marker words are skipped."""
+    from faily.core.paths import TMP_DIR
+    from faily.modules import piper
+    from faily.modules.sample_platter import base_voice_key
+
+    key = base_voice_key()
+    if key not in piper.BASE_VOICES or not piper.sample_ready(key):
+        return {k: {"skipped": "the base voice's preview model isn't downloaded"} for k, _, _ in clips}
+    onnx, label = piper.sample_onnx_path(key), piper.BASE_VOICES[key].get("label", key)
+    tmp = TMP_DIR / "accent_ref"
+    out = {}
+    for i, (k, path, text) in enumerate(clips):
+        if cancel and cancel[0]:
+            break
+        if on_progress:
+            on_progress(i, len(clips), Path(path).stem)
+        try:
+            r = check_clip(Path(path), text, onnx, label, tmp)
+            out[k] = r if r is not None else {"skipped": "no marker words in this line"}
+        except Exception as exc:                                       # noqa: BLE001
+            out[k] = {"skipped": f"couldn't measure: {str(exc)[:120]}"}
+    return out
+
+
+# ── a 0-100 score for the sample platter's ranking ───────────────────────────
+# Per marker, how far the configuration has moved IN THE ACCENT DIRECTION, in units of that
+# marker's flag threshold: 0 = like the reference, 1 = exactly at the flag line. Moving the other
+# way (more glide, a stronger r, a bigger pin-pen gap…) costs nothing. Up to half-way to the
+# threshold is the normal spread between two American voices and scores 100; at the threshold 50;
+# 1.5x past it 0. (Lessac vs Amy scores ~93 this way; a plain closeness score gave it 43.)
+
+def _drift(k: str, v: float, r: float) -> float:
+    if k == "price":
+        return max(0.0, 1 - v / r) / 0.5                    # flag at ratio 0.5
+    if k == "face":
+        return max(0.0, v - r) / 90.0                       # flag at +90 Hz
+    if k == "r":
+        return max(0.0, 1 - v / r) / 0.5                    # flag at ratio 0.5
+    if k == "pinpen":
+        return max(0.0, 1 - max(v, 0.0) / r) / 0.6          # flag at ratio 0.4
+    if k == "mouth":
+        return max(0.0, v - r) / 250.0                      # flag at +250 Hz
+    return 0.0
+
+
+def score(acc: dict | None, ref: dict | None) -> dict:
+    """{"score": 0-100 or None, "markers": {marker: 0-100}} — the mean over the markers both sides have
+    (same PLAUSIBLE / MIN_REF guards as compare)."""
+    per = {}
+    for k in MARKERS:
+        v = ((acc or {}).get(k) or {}).get("value")
+        r = ((ref or {}).get(k) or {}).get("value")
+        lo, hi = PLAUSIBLE[k]
+        if v is None or r is None or not lo <= v <= hi or not lo <= r <= hi or r < MIN_REF.get(k, -1e9):
+            continue
+        d = _drift(k, v, r)
+        per[k] = round(max(0.0, min(100.0, 100 * (1 - max(0.0, d - 0.5)))), 1)
+    return {"score": round(float(np.mean(list(per.values()))), 1) if per else None, "markers": per}

@@ -24,7 +24,7 @@ from faily.ui.components import bind_play, play_url, show_error
 from faily.ui.tabs.qualify_sections import ClipEditor
 
 _PASSES = ("volume", "trim", "transcript")
-_TITLES = {"volume": "VOLUME", "trim": "TRIM", "transcript": "TRANSCRIPT", "artifacts": "NOISES"}
+_TITLES = {"volume": "VOLUME", "trim": "TRIM", "transcript": "TRANSCRIPT", "artifacts": "NOISES", "accent": "ACCENT"}
 _PREVIEW_DIR = TMP_DIR / "qualify_preview"
 _LBL = "text-[#444] font-mono text-[10px] tracking-widest"
 
@@ -59,6 +59,9 @@ def _headline(suggestions: dict[str, dict], clip: K.Clip, staging: bool) -> str:
     pa = suggestions.get("artifacts")
     if pa:
         parts.extend(pa["issues"])
+    ac = suggestions.get("accent") or {}
+    if ac.get("flags"):
+        parts.append(f"accent: {len(ac['flags'])} marker{'s' if len(ac['flags']) != 1 else ''} flagged")
     tr = suggestions.get("transcript")
     if tr and tr["issues"]:
         if staging or not clip.transcript.strip():
@@ -71,6 +74,10 @@ def _headline(suggestions: dict[str, dict], clip: K.Clip, staging: bool) -> str:
 
 def _needs_attention(sug: dict[str, dict]) -> bool:
     for p, r in sug.items():
+        if p == "accent":
+            if r.get("flags"):
+                return True
+            continue
         if p == "artifacts":
             if (r.get("issues") or r.get("mute") or r.get("recommend_delete")
                     or (r.get("words") and r["words"]["kind"] == "mismatch")):
@@ -140,7 +147,7 @@ def open_qualify_dialog(char_name: str, on_done=lambda: None, staging: dict | No
         return
     has_inflated = any(c.source == "inflated" for c in clips.values())
     noun = (staging or {}).get("noun", "slices")
-    all_checks = _PASSES + ("artifacts",)
+    all_checks = _PASSES + ("artifacts", "accent")
     by_clip: dict[str, dict[str, dict]] = {}       # clip key -> {pass: suggestion}
     queue: list[str] = []                          # clip keys in review order
     pos = [0]
@@ -439,8 +446,9 @@ def open_qualify_dialog(char_name: str, on_done=lambda: None, staging: dict | No
         want = scope.value if scope is not None else "both"
         keys = {k for k, c in clips.items()
                 if want == "both" or (c.source == "inflated") == (want == "inflated")}
-        generic = tuple(p for p in passes if p != "artifacts")
+        generic = tuple(p for p in passes if p not in ("artifacts", "accent"))
         do_audit = "artifacts" in passes
+        do_accent = "accent" in passes
         share = 0.5 if (generic and do_audit) else 1.0           # progress share of the generic checks
 
         def on_audit(i, n, name):
@@ -463,6 +471,16 @@ def open_qualify_dialog(char_name: str, on_done=lambda: None, staging: dict | No
                             if k in keys and c.source == "inflated" and c.transcript.strip()]
                 if inflated and not cancel[0]:
                     AQ.refine_audits(out["artifacts"], inflated, on_refine, cancel)
+            if do_accent and not cancel[0]:
+                # inflated clips only: the recordings ARE the target accent (and casual speech reduces the markers)
+                from faily.modules import accent as AC
+                todo = [(k, c.audio, c.transcript) for k, c in clips.items()
+                        if k in keys and c.source == "inflated" and c.transcript.strip()]
+
+                def on_accent(i, n, name):
+                    prog["frac"] = i / max(n, 1)
+                    prog["text"] = f"inflated clips: accent markers · {i + 1}/{n} · {name}"
+                out["accent"] = AC.audit_clips(todo, on_accent, cancel)
             return out
 
 

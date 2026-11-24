@@ -53,7 +53,8 @@ def fill_radius(score: float, r0: float, r1: float) -> float:
     return r0 + (r1 - r0) * s ** CONTRAST
 
 
-def rose_svg(fit: dict, size: int = 96, *, pending: str | None = None, dashed: bool = False) -> str:
+def rose_svg(fit: dict, size: int = 96, *, pending: str | None = None, dashed: bool = False,
+             weights: dict | None = None) -> str:
     """The glyph for one setup's fit parts. pending ("waiting" / "sampling…") draws an empty dab."""
     c = size / 2
     r1, r0 = c - 3, size * 0.2
@@ -65,8 +66,12 @@ def rose_svg(fit: dict, size: int = 96, *, pending: str | None = None, dashed: b
                    f'font-family="monospace" fill="{TEXT_MUTED}">{html.escape(pending)}</text></svg>')
         return "".join(out)
     a = 0.0
-    for key, w in FIT_WEIGHTS.items():
+    W = weights or FIT_WEIGHTS
+    for key in FIT_WEIGHTS:
+        w = W.get(key, 0.0)
         span = w * 360
+        if span <= 0:
+            continue
         col = PART_COLORS[key]
         v = fit.get(key)
         tip = f"{FIT_LABELS[key]}: {v if v is not None else 'not measured'} / 100 · counts {round(w * 100)}% of the overall"
