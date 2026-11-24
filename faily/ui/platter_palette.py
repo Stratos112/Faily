@@ -126,6 +126,9 @@ _LAYOUTS = {
 }
 
 
+BUCKET_AT = (89.0, 85.0)           # the BLEND bucket: a corner none of the cluster layouts use
+
+
 def cluster_layout(k: int) -> tuple[list[tuple[float, float]], tuple[float, float]]:
     """Centres for k backend clusters and the spot for the base voice's bowl."""
     if k in _LAYOUTS:
@@ -215,6 +218,7 @@ def edges_svg(edges: list[tuple[tuple[float, float], tuple[float, float], str]])
         "child": 'stroke="#6b6a64" stroke-opacity="0.55" stroke-width="1.1"',
         "base": 'stroke="#55546e" stroke-opacity="0.5" stroke-width="1" stroke-dasharray="4 4"',
         "add": 'stroke="#4a4a46" stroke-opacity="0.5" stroke-width="1" stroke-dasharray="2 4"',
+        "blend": 'stroke="#d9a400" stroke-opacity="0.45" stroke-width="1.2" stroke-dasharray="5 4"',
     }
     lines = "".join(
         f'<line x1="{a[0]:.2f}" y1="{a[1]:.2f}" x2="{b[0]:.2f}" y2="{b[1]:.2f}" {style[k]} '

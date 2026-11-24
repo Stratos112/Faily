@@ -3612,6 +3612,21 @@ class TestHubUi(Sandboxed):
         reset = next(e for e in client.elements.values() if isinstance(e, ui.button) and e.text == "RESET")
         click(reset)
         self.assertIsNone(ST.get_platter_weights())
+        # drop a node on the BLEND bucket -> it's in the blend; the bucket opens the blend editor
+        bucket = next(e for e in client.elements.values() if "rounded-full" in e.classes
+                      and "dashed" in e.style.get("border", ""))
+        for l in list(bucket._event_listeners.values()):
+            if l.type == "drop":
+                handle_event(l.handler, GenericEventArguments(sender=bucket, client=client, args=cfg["id"]))
+        self.assertEqual(SP.blend(SP.load_state("alice")), {cfg["id"]: 100})
+        texts = " ".join(e.text for e in client.elements.values() if isinstance(getattr(e, "text", None), str))
+        self.assertIn("Every script category is split across these", texts)
+        self.assertIn("100%", texts)
+        stepper = next(e for e in client.elements.values() if isinstance(e, ui.stepper))
+        stepper.set_value("Zero-Shot Backend")                               # the wizard's backend step shows the blend
+        texts = " ".join(e.text for e in client.elements.values() if isinstance(getattr(e, "text", None), str))
+        self.assertIn("GENERATE FROM THE BLEND", texts)
+        stepper.set_value("Sample Platter")
         # the + bubble opens NEW CONFIGURATION; SAMPLE IT adds a custom configuration (queued, since a run is "going")
         from faily.ui.tabs import sample_platter_panel as PANEL
         bubble = next(e for e in client.elements.values()
@@ -4554,6 +4569,42 @@ class TestSamplePlatter(Sandboxed):
         top, _ = self.SP.custom_config(st, "f5_tts", 33, 9)                              # clamped into range
         self.assertEqual((top["p1"], top["p2"]), (32, 2.0))
         self.assertIsNone(self.SP.parent_id(top))
+
+    def test_blend_splits_lights_evenly_and_moves_only_free_ones(self):
+        st = self.SP.new_state("x", "quick", self.SP.grid_configs("quick", ["chatterbox", "f5_tts"]), [])
+        for c in st["configs"]:
+            c["status"] = "done"
+        a, b, c3 = (c["id"] for c in st["configs"][:3])
+        self.assertTrue(self.SP.add_to_blend(st, a))
+        self.assertTrue(self.SP.add_to_blend(st, b))
+        self.assertEqual(self.SP.blend(st), {a: 50, b: 50})
+        self.assertFalse(self.SP.add_to_blend(st, a))                       # already in
+        self.assertFalse(self.SP.add_to_blend(st, "nope~1~1"))
+        self.SP.add_to_blend(st, c3)
+        self.assertEqual(sorted(self.SP.blend(st).values()), [30, 35, 35])
+        self.assertTrue(self.SP.set_blend_level(st, a, 15))                 # nothing free: capped
+        self.SP.set_blend_level(st, b, 1)                                    # frees lights…
+        self.assertFalse(self.SP.set_blend_level(st, a, 13))                # …a takes them
+        self.assertEqual(sum(self.SP.blend(st).values()), 100)
+        self.SP.remove_from_blend(st, a)
+        self.assertEqual(self.SP.blend(st), {b: 50, c3: 50})                # re-split evenly
+        st["configs"][1]["status"] = "pending"                              # a member that isn't sampled drops out
+        self.assertEqual(list(self.SP.blend(st)), [c3])
+        shares = self.SP.blend_shares(st)
+        self.assertEqual([round(sh, 2) for _, sh in shares], [1.0])
+
+    def test_blend_lines_split_every_category(self):
+        from faily.modules.inflation import ScriptLine
+        lines = [ScriptLine(cat, f"{cat}{i}") for cat in ("conversation", "sibilance", "angry") for i in range(5)]
+        a, b = self.SP.blend_lines(lines, [0.5, 0.5])
+        self.assertEqual(len(a) + len(b), 15)
+        for cat in ("conversation", "sibilance", "angry"):
+            self.assertIn(sum(1 for l in a if l.category == cat), (2, 3))   # each member covers every category
+        self.assertEqual(abs(len(a) - len(b)), 1)                            # spare lines rotate between members
+        self.assertEqual({l.text for l in a} & {l.text for l in b}, set())
+        three = self.SP.blend_lines(lines, [0.6, 0.2, 0.2])
+        self.assertEqual([len(x) for x in three], [9, 3, 3])
+        self.assertEqual(self.SP.blend_lines(lines, []), [])
 
     def test_state_roundtrip_and_ranking(self):
         make_char("alice", refs=1)

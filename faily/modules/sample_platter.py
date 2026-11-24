@@ -1054,3 +1054,86 @@ def score_clips(char_name: str, clips: list[tuple[str, Path, str, bool]], on_pro
         except Exception as exc:                       # noqa: BLE001
             out[key] = {"skipped": f"couldn't measure: {str(exc)[:160]}"}
     return out
+
+
+# ── the blend: inflation data generated from several configurations ──────────
+# state["blend"] = {config id: points}, points in LIGHT steps summing to at most 100. Adding or
+# removing a member splits the lights evenly again; set_blend_level moves lights like the score
+# weights (only from free ones). The inflation wizard splits every script category across the
+# members by these shares (blend_lines).
+
+def blend(state: dict) -> dict[str, int]:
+    """The blend's members that still exist and are sampled, with their points."""
+    done = {c["id"] for c in state.get("configs", []) if c.get("status") == "done"}
+    return {k: int(v) for k, v in (state.get("blend") or {}).items() if k in done}
+
+
+def _even(ids: list[str]) -> dict[str, int]:
+    if not ids:
+        return {}
+    base, extra = divmod(LIGHTS, len(ids))
+    return {k: (base + (1 if i < extra else 0)) * LIGHT for i, k in enumerate(ids)}
+
+
+def add_to_blend(state: dict, cfg_id: str) -> bool:
+    """Add a sampled configuration (re-splitting evenly). False if it isn't one, or is already in."""
+    if not any(c["id"] == cfg_id and c.get("status") == "done" for c in state.get("configs", [])):
+        return False
+    cur = blend(state)
+    if cfg_id in cur or len(cur) >= LIGHTS:
+        return False
+    state["blend"] = _even(list(cur) + [cfg_id])
+    return True
+
+
+def remove_from_blend(state: dict, cfg_id: str) -> None:
+    cur = blend(state)
+    cur.pop(cfg_id, None)
+    state["blend"] = _even(list(cur))
+
+
+def set_blend_level(state: dict, cfg_id: str, level: int) -> bool:
+    """Give one member `level` lights, only from free ones (like the score weights). True if capped."""
+    cur = blend(state)
+    if cfg_id not in cur:
+        return False
+    lights = {k: v // LIGHT for k, v in cur.items()}
+    free = LIGHTS - sum(lights.values())
+    level = max(0, min(LIGHTS, int(level)))
+    new = min(level, lights[cfg_id] + free)
+    lights[cfg_id] = new
+    state["blend"] = {k: v * LIGHT for k, v in lights.items()}
+    return new < level
+
+
+def blend_shares(state: dict) -> list[tuple[dict, float]]:
+    """(configuration, share 0-1) for the members with any lights on, in blend order."""
+    cur = {k: v for k, v in blend(state).items() if v > 0}
+    total = sum(cur.values())
+    by_id = {c["id"]: c for c in state.get("configs", [])}
+    return [(by_id[k], v / total) for k, v in cur.items()] if total else []
+
+
+def blend_lines(lines: list, shares: list[float]) -> list[list]:
+    """Split script lines across blend members: WITHIN EVERY CATEGORY, each member gets its share
+    (largest remainder), so each member covers every category. `lines` have a .category; returns one
+    list per member, in the original order."""
+    out: list[list] = [[] for _ in shares]
+    if not shares:
+        return out
+    by_cat: dict[str, list] = {}
+    for ln in lines:
+        by_cat.setdefault(ln.category, []).append(ln)
+    for ci, items in enumerate(by_cat.values()):
+        n = len(items)
+        exact = [s * n for s in shares]
+        counts = [int(e) for e in exact]
+        m = len(shares)                         # ties rotate by category, so spare lines don't all go to one member
+        for i in sorted(range(m), key=lambda i: (-(round(exact[i] - counts[i], 9)), (i - ci) % m))[: n - sum(counts)]:
+            counts[i] += 1
+        pos = 0
+        for i, cnt in enumerate(counts):
+            out[i].extend(items[pos:pos + cnt])
+            pos += cnt
+    order = {id(ln): j for j, ln in enumerate(lines)}
+    return [sorted(o, key=lambda ln: order[id(ln)]) for o in out]

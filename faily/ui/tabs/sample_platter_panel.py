@@ -245,6 +245,10 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
                           "label": f"BASE · {base['label']}", "size": 62, "kind": "base", "x": base_pt[0], "y": base_pt[1],
                           "pinned": True})
             links += [("base", nd["id"], "base") for nd in nodes if nd["kind"] == "centre"]
+        if state.get("configs"):
+            nodes.append({"id": "blend", "kind": "bucket", "size": 104, "x": PP.BUCKET_AT[0], "y": PP.BUCKET_AT[1],
+                          "pinned": True, "label": ""})
+            links += [("blend", cid, "blend") for cid in SP.blend(state)]
         for nd in nodes:
             nd["r"] = nd["size"] / 2 + PP.LABEL_ROOM
         PP.relax(nodes)
@@ -260,8 +264,55 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
                 if nd["kind"] == "add":
                     _add_bubble(nd)
                     continue
+                if nd["kind"] == "bucket":
+                    _bucket(nd)
+                    continue
                 _dab(nd["c"], nd["x"], nd["y"], nd["size"], nd.get("rank"), label=nd["label"],
                      centre=nd["kind"] == "centre", base=nd["kind"] == "base", up=nd.get("up"), remove=nd.get("remove"))
+
+    def _bucket(nd: dict):
+        """The BLEND bucket: drop configuration nodes on it; the inflation wizard splits every script category
+        across what's in it. Click it to adjust the blend."""
+        members = SP.blend_shares(state)
+        sel = _selected[0] == "blend"
+        size = nd["size"]
+        with ui.element("div").classes(
+                "absolute flex flex-col items-center justify-center rounded-full cursor-pointer select-none "
+                "transition-all").style(
+                f"left:{nd['x']:.2f}%;top:{nd['y']:.2f}%;width:{size}px;height:{size}px;transform:translate(-50%,-50%);"
+                f"z-index:2;border:2px dashed {'#d9a400' if members else '#555'};"
+                f"background:{'rgba(217,164,0,0.08)' if members else '#121212'};"
+                + ("box-shadow:0 0 0 2px #f0efec, 0 0 22px rgba(240,239,236,0.3);" if sel else "")) as bucket:
+            ui.label("BLEND").classes("font-mono text-[10px] tracking-widest " + ("text-amber-300" if members else "text-[#888]"))
+            if members:
+                with ui.row().classes("gap-[2px] justify-center flex-wrap").style(f"max-width:{size - 18}px"):
+                    for c, share in members[:6]:
+                        with ui.column().classes("items-center gap-0"):
+                            ui.html(PP.rose_svg(c.get("fit") or {}, 26, weights=_W[0]), sanitize=False).style("line-height:0")
+                            ui.label(f"{share * 100:.0f}%").classes("font-mono text-[8px] text-[#ccc]")
+            else:
+                ui.label("drop nodes here").classes("font-mono text-[9px] text-[#666]")
+        bucket.on("click", lambda: _select("blend"))
+        bucket.on("dragover", js_handler="(e) => { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; "
+                                         "e.currentTarget.style.background = 'rgba(217,164,0,0.22)'; }")
+        bucket.on("dragleave", js_handler="(e) => { e.currentTarget.style.background = ''; }")
+        bucket.on("drop", lambda e: _add_blend(e.args),
+                  js_handler="(e) => { e.preventDefault(); emit(e.dataTransfer.getData('text/plain')); }")
+        bucket.tooltip("Drag configuration nodes here to generate the inflation data as a blend of them. Click to adjust.")
+
+    def _add_blend(cid):
+        cid = cid if isinstance(cid, str) else (cid or {}).get("value") if isinstance(cid, dict) else None
+        if not cid:
+            return
+        if SP.add_to_blend(state, cid):
+            _save_view()
+            ui.notify("Added to the blend — the lights are split evenly again", timeout=2000)
+        elif cid in SP.blend(state):
+            ui.notify("Already in the blend", type="info", timeout=1500)
+        else:
+            ui.notify("Only sampled configurations can go in the blend", type="warning", timeout=2000)
+        _selected[0] = "blend"
+        _render()
 
     def _add_bubble(nd: dict):
         b = nd["backend"]
@@ -285,6 +336,10 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
                 f"left:{x:.2f}%;top:{y:.2f}%;transform:translate(-50%,-{size / 2:.0f}px);width:{size + 60}px;"
                 + ("z-index:3;" if sel else "z-index:2;" if centre else "z-index:1;")).on(
                 "click", lambda cid=c["id"]: _select(cid)) as dab:
+            if c.get("status") == "done" and any(x["id"] == c["id"] for x in state.get("configs", [])):
+                dab.props("draggable=true")                   # drag onto the BLEND bucket (the browser shows a see-through copy)
+                dab.on("dragstart", js_handler=f"(e) => {{ e.dataTransfer.setData('text/plain', {c['id']!r}); "
+                                               "e.dataTransfer.effectAllowed = 'copy'; }")
             glow = ("box-shadow:0 0 0 2px #f0efec, 0 0 22px rgba(240,239,236,0.35);" if sel else
                     "box-shadow:0 0 0 1px #3d3d3a, 0 0 14px rgba(160,160,150,0.10);" if centre else "")
             ui.html(PP.rose_svg(c.get("fit") or {}, size, pending=pending, dashed=base, weights=_W[0]),
@@ -487,6 +542,9 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
                         v = (base["accent"].get(k) or {}).get("value")
                         ui.label(f"{m['label']}: {'–' if v is None else f'{v:.0f} Hz'}").classes(_DIM).tooltip(m["what"])
                 return
+            if sid == "blend":
+                _blend_editor()
+                return
             if sid and sid.startswith("avg:"):
                 b = sid[4:]
                 avg = SP.backend_average(state, b)
@@ -532,6 +590,14 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
                 ui.button("REFINE AROUND IT", icon="tune", on_click=lambda c=c: _refine(c)).props(
                     "outline color=grey-5").classes("font-mono").tooltip(
                     "Sample the settings just around this configuration (each nudged down and up)")
+                if c["id"] in SP.blend(state):
+                    ui.button("IN THE BLEND", icon="blender", on_click=lambda: _select("blend")).props(
+                        "flat color=amber").classes("font-mono").tooltip("Open the blend")
+                else:
+                    ui.button("ADD TO BLEND", icon="add", on_click=lambda c=c: _add_blend(c["id"])).props(
+                        "outline color=amber").classes("font-mono").tooltip(
+                        "Generate the inflation data as a blend that includes this configuration (or drag its node "
+                        "onto the BLEND bucket)")
             _accent_block(c)
             if state.get("target"):
                 with ui.expansion("WHAT IT WOULD TEACH · HOW TO TRAIN ON IT", value=True).props(
@@ -571,6 +637,62 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
                      "General American reference. The recordings' column is casual speech, where “I”, “for”, “her” "
                      "are naturally reduced, so it's shown but not compared. A rough check of five markers, not an "
                      "accent classifier.").classes("text-[#555] font-mono text-[9px] leading-snug")
+
+    def _blend_editor():
+        members = SP.blend(state)
+        shares = dict((c["id"], sh) for c, sh in SP.blend_shares(state))
+        by_id = {c["id"]: c for c in state.get("configs", [])}
+        ui.label("BLEND").classes("text-white font-mono text-[15px]")
+        if not members:
+            ui.label("Empty. Drag configuration nodes onto the BLEND bucket (or use ADD TO BLEND on one) and the "
+                     "inflation wizard will generate from all of them: every script category is split across them by "
+                     "their shares.").classes(_DIM + " leading-snug")
+            return
+        free = SP.LIGHTS - sum(v // SP.LIGHT for v in members.values())
+        ui.label(f"Every script category is split across these by their share — e.g. 40 conversation lines at 50/50 "
+                 f"give 20 to each. {free} of {SP.LIGHTS} lights free; turn lights off on one to give them to "
+                 "another.").classes(_DIM + " leading-snug")
+        for cid, pts in members.items():
+            c = by_id[cid]
+            lit = pts // SP.LIGHT
+            with ui.row().classes("w-full items-center gap-2 flex-nowrap mt-1"):
+                ui.html(PP.rose_svg(c.get("fit") or {}, 34, weights=_W[0]), sanitize=False).style("line-height:0").classes(
+                    "cursor-pointer").on("click", lambda cid=cid: _select(cid))
+                with ui.column().classes("gap-0 min-w-0 flex-grow"):
+                    ui.label(f"{BACKENDS[c['backend']]['label']} · {_settings_text(c)}").classes(
+                        "text-[#ddd] font-mono text-[10px] truncate")
+                    with ui.row().classes("gap-[3px] flex-nowrap items-center"):
+                        for n in range(SP.LIGHTS):
+                            on = n < lit
+                            ui.element("div").classes("cursor-pointer rounded-full").style(
+                                "width:9px;height:9px;" + ("background:#d9a400;box-shadow:0 0 5px #d9a400aa;" if on else
+                                                           "background:#1c1c1c;border:1px solid " +
+                                                           ("#3a3a3a;" if n < lit + free else "#232323;"))
+                            ).on("click", lambda cid=cid, n=n, lit=lit: _blend_light(cid, n, lit))
+                ui.label(f"{shares.get(cid, 0) * 100:.0f}%").classes("text-[#f0efec] font-mono text-[12px] w-10 text-right")
+                ui.button(icon="close", on_click=lambda cid=cid: _remove_blend(cid)).props(
+                    "flat round dense size=xs color=grey-6").tooltip("Take it out of the blend")
+        with ui.row().classes("w-full gap-2 mt-2"):
+            ui.button("EVEN SPLIT", on_click=_even_blend).props("flat dense color=grey-5").classes("font-mono")
+            ui.button("CLEAR", on_click=lambda: (state.__setitem__("blend", {}), _save_view(), _render())).props(
+                "flat dense color=grey-6").classes("font-mono")
+
+    def _blend_light(cid: str, n: int, lit: int):
+        capped = SP.set_blend_level(state, cid, n if n < lit else n + 1)
+        if capped:
+            ui.notify("No free lights — turn some off on another member first", type="warning", timeout=2000)
+        _save_view()
+        _render()
+
+    def _remove_blend(cid: str):
+        SP.remove_from_blend(state, cid)
+        _save_view()
+        _render()
+
+    def _even_blend():
+        state["blend"] = SP._even(list(SP.blend(state)))
+        _save_view()
+        _render()
 
     def _render_strategy(c: dict):
         t, base = state.get("target") or {}, state.get("base")
@@ -624,7 +746,7 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
 
     def _render():
         sel = _selected[0]
-        if sel is None or (sel != "base" and not (sel.startswith("avg:") and sel[4:] in SP.backends_in(state))
+        if sel is None or (sel not in ("base", "blend") and not (sel.startswith("avg:") and sel[4:] in SP.backends_in(state))
                            and not any(c["id"] == sel for c in state.get("configs") or [])):
             _selected[0] = _best_id()
         lines = state.get("lines") or []

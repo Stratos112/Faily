@@ -23,6 +23,7 @@ from faily.modules import autoqualify as AQ
 from faily.ui.components import section_label, show_error, model_picker, bind_play, output_url, overlay_host
 from faily.ui.tabs.qualify_dialog import open_qualify_dialog
 from faily.ui.tabs.sample_platter_panel import build_platter_panel
+from faily.modules import sample_platter as SP
 
 def _section_row(text: str, tip: str):
     with ui.row().classes("items-center gap-1"):
@@ -187,6 +188,11 @@ def open_inflation_dialog(char_name: str, on_committed: Callable[[], None], pres
     _started: list[bool] = [False]
     _minimized: list[bool] = [False]
     _phase: list[str] = ["setup"]          # setup -> generating -> review
+    _use_blend: list[bool] = [True]          # generate from the sample platter's BLEND when it has members
+
+    def _blend_members():
+        st = SP.load_state(char_name) or {}
+        return SP.blend_shares(st)
     if isinstance(resume, dict):           # picking up a saved run: straight to reviewing what it made
         for k, w in (resume.get("weights") or {}).items():
             if k in _weights:
@@ -347,8 +353,30 @@ def open_inflation_dialog(char_name: str, on_committed: Callable[[], None], pres
                               on_click=lambda: stepper.set_value("Sample Platter")).props(
                         "outline dense color=amber").classes("font-mono shrink-0")
 
+                blend_box = ui.column().classes("w-full gap-1")
                 picker_box = ui.column().classes("w-full gap-1")
                 params_col = ui.column().classes("w-full gap-4 mt-2")
+
+                def _render_blend_box():
+                    """The platter's BLEND, if it has members: generate from it (default) or from one backend."""
+                    blend_box.clear()
+                    members = _blend_members()
+                    if not members:
+                        return
+                    with blend_box, ui.column().classes(
+                            "w-full gap-1 px-3 py-2 rounded border border-[#3a2f10] bg-[#141005]"):
+                        with ui.row().classes("w-full items-center gap-2"):
+                            ui.switch("GENERATE FROM THE BLEND", value=_use_blend[0],
+                                      on_change=lambda e: (_use_blend.__setitem__(0, bool(e.value)), _render_blend_box())
+                                      ).props("dense color=amber").classes("font-mono text-[11px] text-amber-300")
+                        ui.label("  ·  ".join(f"{c['label']} — {sh * 100:.0f}%" for c, sh in members)).classes(
+                            "text-[#ccc] font-mono text-[10px] leading-snug")
+                        ui.label("Every script category is split across these by their share (set on the Sample Platter's "
+                                 "BLEND bucket)." if _use_blend[0] else
+                                 "Off: the single backend and settings below are used instead.").classes(
+                            "text-[#777] font-mono text-[10px]")
+                    picker_box.set_visibility(not _use_blend[0])
+                    params_col.set_visibility(not _use_blend[0])
 
                 def _rebuild_params(values: tuple[float, float] | None = None):
                     params_col.clear()
@@ -379,13 +407,16 @@ def open_inflation_dialog(char_name: str, on_committed: Callable[[], None], pres
                         model_picker(backend_opts, _backend[0], _on_backend)
 
                 def _use_setup(backend: str, p1: float, p2: float):
-                    """USE THESE SETTINGS from the sample platter: select that backend with those values."""
+                    """USE THESE SETTINGS from the sample platter: select that backend with those values (and use it
+                    on its own — a single configuration picked on purpose beats the blend)."""
+                    _use_blend[0] = False
                     _backend[0] = backend
                     _build_picker()
                     _rebuild_params((p1, p2))
                     _save_soon()
 
                 _use_setup_ref[0] = _use_setup
+                stepper.on_value_change(lambda e: _render_blend_box() if e.value == "Zero-Shot Backend" else None)
                 _build_picker()
                 _rebuild_params((_param1[0], _param2[0]) if isinstance(resume, dict) else None)
 
@@ -446,21 +477,41 @@ def open_inflation_dialog(char_name: str, on_committed: Callable[[], None], pres
                         _ui_safe(lambda: gen_log.push(f"Freeing GPU memory ({', '.join(manager.loaded)})…"))
                         manager.unload_all()
 
-                    _ui_safe(lambda: gen_log.push(f"Generating {len(_lines)} clips with {BACKENDS[_backend[0]]['label']}…"))
+                    members = _blend_members() if _use_blend[0] else []
+                    if members:                               # the platter's blend: split every category across it
+                        groups = SP.blend_lines(_lines, [sh for _, sh in members])
+                        jobs = [(c["backend"], c["p1"], c["p2"], c["label"], g) for (c, _), g in zip(members, groups) if g]
+                        _ui_safe(lambda: gen_log.push(f"Generating {len(_lines)} clips from the blend: " + "; ".join(
+                            f"{lbl} — {len(g)}" for _, _, _, lbl, g in jobs)))
+                    else:
+                        jobs = [(_backend[0], _param1[0], _param2[0], BACKENDS[_backend[0]]["label"], _lines)]
+                        _ui_safe(lambda: gen_log.push(f"Generating {len(_lines)} clips with {BACKENDS[_backend[0]]['label']}…"))
+                    done_before = [0]
+                    total_all = len(_lines)
 
                     def _on_progress(i, total, line):
-                        _ui_safe(lambda: gen_progress.set_value(i / total))
-                        _ui_safe(lambda: gen_status.set_text(f"{i}/{total} — {CATEGORIES[line.category]['label']}"))
-                        _ui_safe(lambda: gen_log.push(f"[{i}/{total}] ({line.category}) {line.text[:60]}"))
+                        j = done_before[0] + i
+                        _ui_safe(lambda: gen_progress.set_value(j / total_all))
+                        _ui_safe(lambda: gen_status.set_text(f"{j}/{total_all} — {CATEGORIES[line.category]['label']}"))
+                        _ui_safe(lambda: gen_log.push(f"[{j}/{total_all}] ({line.category}) {line.text[:60]}"))
 
                     def _on_error(i, line, exc):
                         _ui_safe(lambda: gen_log.push(f"  ✗ failed: {exc}"))
 
                     try:
-                        results = await generate_batch(
-                            char_name, _lines, _backend[0], _param1[0], _param2[0],
-                            staging_dir, _cancel, _on_progress, _on_error, _on_clip,
-                        )
+                        results = []
+                        for backend, p1, p2, label, group in jobs:
+                            if _cancel[0]:
+                                break
+                            if len(jobs) > 1:
+                                _ui_safe(lambda label=label, group=group: gen_log.push(f"— {label}: {len(group)} clips"))
+                                if manager.loaded:
+                                    manager.unload_all()          # one zero-shot model at a time
+                            results += await generate_batch(
+                                char_name, group, backend, p1, p2,
+                                staging_dir, _cancel, _on_progress, _on_error, _on_clip,
+                            )
+                            done_before[0] += len(group)
                         _candidates[:] = results
                     except Exception as exc:
                         _ui_safe(lambda: show_error(exc))
