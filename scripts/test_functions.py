@@ -3313,6 +3313,56 @@ class TestQualifyVolume(unittest.TestCase):
             self.assertFalse(quiet["issues"])
 
 
+class TestCutOffEndings(unittest.TestCase):
+    """Generated clips whose last word is chopped (F5 sizes its output too short)."""
+
+    @staticmethod
+    def speech(sr=22050, decay=True):
+        x = speechish(2.0, sr=sr, level=0.3, seed=4)
+        if decay:                                       # a natural ending: fade to near silence, then a little room
+            n = int(0.25 * sr)
+            x[-n:] *= np.linspace(1, 0, n) ** 3
+            x = np.concatenate([x, np.zeros(int(0.15 * sr), dtype=x.dtype)])
+        return x
+
+    def test_detects_a_clip_that_stops_mid_sound(self):
+        from faily.modules import autoqualify as AQ
+        self.assertIsNotNone(AQ.ends_cut_off(self.speech(decay=False), 22050))
+        self.assertIsNone(AQ.ends_cut_off(self.speech(decay=True), 22050))
+        self.assertIsNone(AQ.ends_cut_off(np.zeros(100, dtype=np.float32), 22050))   # too short to judge
+
+    @regression("30 of 52 of eg2's F5 clips ended mid-word: F5 sizes its output from the reference's speaking rate, "
+                "and our trimmed, chained references make it guess too short.",
+                "Keep vc._f5_infer regenerating a take that autoqualify.ends_cut_off flags, with fix_duration stretched.")
+    def test_f5_regenerates_a_take_that_ends_mid_word(self):
+        from faily.modules import vc
+        calls = []
+        cut, whole = self.speech(decay=False), self.speech(decay=True)
+
+        class FakeF5:
+            def infer(self, **kw):
+                calls.append(kw.get("fix_duration"))
+                return (cut if len(calls) == 1 else whole), 22050, None
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(vc.manager, "load", lambda key, fn: FakeF5()), \
+                mock.patch.object(vc, "_f5_ref_seconds", lambda p, t: 5.0):
+            out = Path(d) / "o.wav"
+            vc._f5_infer("Hello there.", Path("ref.wav"), out, 32, 1.0, "ref text")
+            got, _ = sf.read(str(out))
+        self.assertEqual(calls[0], None)                                    # first take: F5's own estimate
+        self.assertAlmostEqual(calls[1], 5.0 + 2.0 * vc.F5_RETRY_STRETCH[0], places=3)   # then 25% more time
+        self.assertEqual(len(calls), 2)                                     # stopped once it ended cleanly
+        self.assertEqual(len(got), len(whole))
+
+    def test_auto_qualify_rejects_cut_off_generated_clips(self):
+        import inspect
+        from faily.modules import autoqualify as AQ
+        src = inspect.getsource(AQ.analyze_clip)
+        self.assertIn("ends_cut_off(mono, sr)", src)
+        self.assertIn("not recording", src)                                  # never for a person's recording
+        self.assertIn('"cut off" in an.reasons[0]', inspect.getsource(AQ.refine_audits))
+
+
 class TestQualifyCache(Sandboxed):
     """modules/qualify_cache.py: a second QUALIFY run only checks new or changed clips."""
 

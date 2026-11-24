@@ -20,7 +20,7 @@ from pathlib import Path
 
 from faily.core.characters import CHARACTERS_DIR
 
-VERSION = 1
+VERSION = 2                        # bump whenever a cached check's logic changes (2: cut-off endings, new accent markers)
 CACHED = ("transcript", "artifacts", "scores")
 
 

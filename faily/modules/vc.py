@@ -546,17 +546,47 @@ def _f5_seed() -> int:
     return random.randint(0, 2**32 - 1)
 
 
+import logging as _logging
+log = _logging.getLogger(__name__)
+# When a take ends mid-word: regenerate with this much more time, in turn, each with a fresh seed. It's partly
+# luck (the same stretch can give a cut or a clean take), so several fresh tries beat one big stretch.
+F5_RETRY_STRETCH = (1.25, 1.5, 1.25, 1.75)
+F5_MIN_SECONDS = 1.5                # retries get at least this much speech (F5 cuts very short lines, e.g. 0.9 s guesses)
+
+
 def _f5_infer(text, ref_path, out, steps, speed, ref_text=""):
+    """F5 doesn't decide when to stop: it sizes the output up front from the reference's speaking rate
+    (reference seconds / reference text bytes x new text bytes). Our references are denser than natural
+    speech (edge silence trimmed off each chained clip, and F5 trims more), so the guess runs short and the
+    last word gets chopped — 30 of 52 of eg2's F5 clips. A take that ends mid-sound is regenerated with
+    `fix_duration` stretched by F5_RETRY_STRETCH; F5 then finishes the sentence in the extra time."""
+    from faily.modules.autoqualify import ends_cut_off
+
     tts = manager.load("f5_tts", _load_f5)
-    wav, sr, _ = tts.infer(
-        ref_file=str(ref_path),
-        ref_text=ref_text,
-        gen_text=text,
-        nfe_step=int(steps),
-        speed=speed,
-        seed=_f5_seed(),
-    )
+    kw = dict(ref_file=str(ref_path), ref_text=ref_text, gen_text=text, nfe_step=int(steps), speed=speed)
+    wav, sr, _ = tts.infer(**kw, seed=_f5_seed())
+    if ends_cut_off(wav, sr) is not None:
+        ref_sec = _f5_ref_seconds(ref_path, ref_text)
+        gen_sec = len(wav) / sr
+        for stretch in F5_RETRY_STRETCH:
+            again, sr2, _ = tts.infer(**kw, seed=_f5_seed(), fix_duration=ref_sec + max(gen_sec * stretch, F5_MIN_SECONDS))
+            wav, sr = again, sr2
+            if ends_cut_off(wav, sr) is None:
+                log.info("F5: last word was cut off; regenerated with %.0f%% more time", (stretch - 1) * 100)
+                break
+        else:
+            log.warning("F5: the take still ends mid-word after %d longer retries: %s", len(F5_RETRY_STRETCH), text[:60])
     sf.write(str(out), wav, sr)
+
+
+def _f5_ref_seconds(ref_path, ref_text) -> float:
+    """Length of the reference as F5 uses it (after its own silence trimming / clipping), which fix_duration includes."""
+    try:
+        from f5_tts.infer.utils_infer import preprocess_ref_audio_text
+        processed, _ = preprocess_ref_audio_text(str(ref_path), ref_text, show_info=lambda *a, **k: None)
+        return float(sf.info(processed).duration)
+    except Exception:                            # noqa: BLE001  (fall back to the file as given)
+        return float(sf.info(str(ref_path)).duration)
 
 
 def _chatterbox_generate(text, ref_path, out, exaggeration, cfg_weight):

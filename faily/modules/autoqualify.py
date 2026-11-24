@@ -67,6 +67,25 @@ TAIL_DEFAULT = 0.10
 WER_OK = 0.10
 WER_REJECT = 0.25
 MAX_SECONDS = 40.0
+CUT_OFF_DB = 20.0                # a generated clip whose last 30 ms are within this many dB of its speech level ends
+CUT_OFF_TAIL = 0.03              # mid-sound: its last word was cut off (F5 under-estimates its own length — see vc._f5_infer)
+
+
+def ends_cut_off(x: np.ndarray, sr: int) -> float | None:
+    """How loud (dB vs the speech level) a clip still is in its last CUT_OFF_TAIL seconds, if that's loud
+    enough to mean it stops mid-word; None if it ends the way speech ends (decayed). On eg2 this split the
+    backends cleanly: 30 of 52 F5 clips vs 1 of 38 Chatterbox / XTTS clips."""
+    x = np.asarray(x, dtype=np.float32)
+    if x.ndim > 1:
+        x = x.mean(axis=1)
+    hop = max(int(HOP * sr), 1)
+    if len(x) < hop * 10:
+        return None
+    frames = x[: len(x) // hop * hop].reshape(-1, hop)
+    db = 20 * np.log10(np.sqrt(np.mean(frames ** 2, axis=1)) + 1e-9)
+    speech = float(np.percentile(db, 90))
+    tail = float(np.mean(db[-max(1, int(CUT_OFF_TAIL / HOP)):])) - speech
+    return round(tail, 1) if tail > -CUT_OFF_DB else None
 
 
 @dataclass
@@ -552,6 +571,9 @@ def analyze_clip(path: Path, script: str, recording: bool = False) -> Analysis:
         cut1 += 1
     an.cut = (cut0 * HOP, min(cut1 * HOP, an.duration))
     an.aligned = True
+    if not recording and (cut := ends_cut_off(mono, sr)) is not None:
+        an.status = "reject"                        # no cut can bring back the end of the last word
+        an.reasons.insert(0, f"the last word is cut off (the clip ends mid-sound, {abs(cut):.0f} dB under the speech)")
     return an
 
 
@@ -675,7 +697,9 @@ def refine_audits(
             if an.status == "reject":
                 audit["issues"] += [r for r in an.reasons if r not in audit["issues"]]
                 audit["recommend_delete"] = True
-                audit["reason"] = audit.get("reason") or "there is a sound between its words that can't be removed cleanly"
+                audit["reason"] = audit.get("reason") or (
+                    an.reasons[0] if an.reasons and "cut off" in an.reasons[0]
+                    else "there is a sound between its words that can't be removed cleanly")
             t0, t1 = an.cut
             lead, tail = t0, an.duration - t1
             before = an.speech_start                       # seconds before the first word
