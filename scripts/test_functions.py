@@ -3110,8 +3110,8 @@ class TestAccent(unittest.TestCase):
 
     def test_the_marker_sentence_has_every_marker(self):
         words = set(self.A._words(self.A.MARKER_LINE))
-        for k, m in self.A.MARKERS.items():
-            self.assertTrue(words & m["words"], k)
+        for k in self.A.MARKERS:
+            self.assertTrue(any(self.A.is_marker(w, k) for w in words), k)
         self.assertTrue(words & self.A.MARKERS["pinpen"]["kit"])
 
     def ref(self, **over):
@@ -3122,13 +3122,13 @@ class TestAccent(unittest.TestCase):
     def test_flags_fire_only_past_their_thresholds(self):
         same = self.A.compare(self.ref(), self.ref(), "Amy")
         self.assertEqual((same["flags"], same["measured"]), ([], 5))
-        cases = {"price": {"price": 100.0}, "face": {"face": 620.0}, "r": {"r": 200.0},
-                 "pinpen": {"pinpen": 20.0}, "mouth": {"mouth": 1900.0}}
+        cases = {"price": {"price": 100.0}, "face": {"face": 600.0}, "r": {"r": 200.0},
+                 "pinpen": {"pinpen": 20.0}, "mouth": {"mouth": 1850.0}}
         for k, over in cases.items():
             got = self.A.compare(self.ref(**over), self.ref(), "Amy")
             self.assertEqual([m for m, r in got["rows"].items() if r["flag"]], [k], k)
             self.assertIn("Amy", got["flags"][0])
-        mild = self.A.compare(self.ref(price=450.0, face=560.0, r=600.0, pinpen=150.0, mouth=1750.0), self.ref())
+        mild = self.A.compare(self.ref(price=450.0, face=550.0, r=600.0, pinpen=150.0, mouth=1700.0), self.ref())
         self.assertEqual(mild["flags"], [])                                # inside the normal spread of two voices
         self.assertEqual(self.A.compare(None, self.ref())["measured"], 0)
 
@@ -3182,7 +3182,8 @@ class TestAccent(unittest.TestCase):
         import inspect
         from faily.ui.tabs import qualify_dialog as QD
         src = inspect.getsource(QD.open_qualify_dialog)
-        self.assertIn('SP.score_clips((staging or {}).get("target") or char_name', src)
+        self.assertIn('target_char = (staging or {}).get("target") or char_name', src)
+        self.assertIn("SP.score_clips(target_char,", src)
 
     def test_score_clips_measures_like_a_platter_node(self):
         from faily.modules import sample_platter as SP
@@ -3200,7 +3201,9 @@ class TestAccent(unittest.TestCase):
         self.assertIsNone(got["b"]["accent"])                             # a recording: no accent
         self.assertIsNone(got["b"]["fit"]["accent"])
         self.assertGreater(got["b"]["fit"]["overall"], got["a"]["fit"]["overall"])   # the accent pulled a down
-        self.assertNotIn("ltas", got["a"]["summary"])
+        self.assertIn("ltas", got["a"]["summary"])                         # kept, so a remembered score can be re-fitted
+        refit = SP.refit_clip_score(dict(got["a"]), target, {**{k: 0.0 for k in SP.FIT_WEIGHTS}, "accent": 1.0})
+        self.assertEqual(refit["fit"]["overall"], 40.0)                     # new weights, no re-measuring
         with mock.patch.object(SP, "measure_clip", mock.Mock(side_effect=RuntimeError("boom"))), \
                 mock.patch.object(SP, "target_metrics", lambda c, use_cache=True: target), \
                 mock.patch.object(self.A, "reference_voice", lambda: None):
@@ -3211,7 +3214,7 @@ class TestAccent(unittest.TestCase):
         self.assertEqual(same["score"], 100.0)
         more_american = self.A.score(self.ref(price=900.0, r=1000.0, pinpen=350.0, face=450.0, mouth=1500.0), self.ref())
         self.assertEqual(more_american["score"], 100.0)                  # moving away from an accent costs nothing
-        at_flag = self.A.score(self.ref(pinpen=100.0), self.ref())       # ratio 0.4 = the flag line
+        at_flag = self.A.score(self.ref(pinpen=250.0 * self.A.FLAG_AT["pinpen"]), self.ref())   # exactly at the flag line
         self.assertAlmostEqual(at_flag["markers"]["pinpen"], 50.0, delta=0.5)
         merged = self.A.score(self.ref(pinpen=-20.0, price=60.0), self.ref())
         self.assertEqual((merged["markers"]["pinpen"], merged["markers"]["price"]), (0.0, 0.0))
@@ -3231,6 +3234,43 @@ class TestAccent(unittest.TestCase):
         st["base"] = None
         SP.refit(st)
         self.assertIsNone(c["fit"]["accent"])                             # no reference: left out, not zeroed
+
+    def test_every_word_with_day_in_it_is_measured_on_its_day_part(self):
+        for w in ("DAY", "TODAY", "YESTERDAY", "SUNDAY", "DAYS", "BIRTHDAY"):
+            self.assertTrue(self.A.is_marker(w, "face"), w)
+        self.assertFalse(self.A.is_marker("DAISY", "face"))
+        self.assertTrue(self.A.has_markers("We met yesterday."))
+        t = np.arange(30) * 0.01
+        F = np.tile([300.0, 1800.0, 2700.0], (30, 1))
+        F[20:, 0] = 800.0                                                  # only the last third ("…day") is open
+        got = self.A.marker_values(t, F, [("YESTERDAY", 0.0, 0.29)])
+        self.assertEqual(got["face"], [800.0])                             # measured on the "day", not "yester"
+        whole = self.A.marker_values(t, F, [("DAY", 0.0, 0.29)])
+        self.assertEqual(whole["face"], [300.0])                           # a plain "day" uses the whole word
+
+    def test_word_rules_cover_everyday_sentences(self):
+        m = self.A.match
+        self.assertEqual(m("NEVER", "r"), (0.0, 1.0))                     # any word ending in r / re
+        self.assertEqual(m("CARE", "r"), (0.0, 1.0))
+        self.assertAlmostEqual(m("TONIGHT", "price")[0], 3 / 7)           # measured on the "igh"
+        self.assertIsNotNone(m("AROUND", "mouth"))
+        self.assertIsNotNone(m("WITHOUT", "mouth"))
+        self.assertIsNone(m("SHOW", "mouth"))                              # "ow" isn't MOUTH (show, know)
+        self.assertIsNotNone(m("WENT", "pinpen"))
+        self.assertTrue(self.A.has_markers("I never said that."))
+
+    def test_low_accent_scores_are_recommended_for_deletion(self):
+        from faily.modules import sample_platter as SP
+        inflated = lambda score: {"inflated": True, "accent": {"score": score, "flags": []}, "fit": {"overall": 80.0}}
+        self.assertEqual(SP.accent_delete(inflated(70.0)), 70.0)
+        self.assertIsNone(SP.accent_delete(inflated(90.0)))
+        self.assertIsNone(SP.accent_delete(inflated(None)))
+        self.assertIsNone(SP.accent_delete({**inflated(50.0), "inflated": False}))    # recordings: never
+        from faily.ui.tabs import qualify_dialog as QD
+        from faily.modules import qualify as K
+        clip = K.Clip("x", Path("x.wav"), "Why?", "inflated")
+        self.assertIn("accent drift (70/100) — delete?", QD._headline({"scores": inflated(70.0)}, clip, False))
+        self.assertTrue(QD._needs_attention({"scores": inflated(70.0)}))
 
     def test_pin_pen_is_the_gap_between_the_two_vowel_groups(self):
         got = self.A.summarize([{"pinpen": [700.0, 720.0], "kit": [500.0], "price": [], "face": [], "r": [], "mouth": []}])
@@ -3257,6 +3297,64 @@ class TestAccent(unittest.TestCase):
         self.assertEqual([l["text"] for l in st["lines"]][-1], self.A.MARKER_LINE)
         again = SP.new_state("x", "quick", [], st["lines"])
         self.assertEqual(sum(1 for l in again["lines"] if l.get("marker")), 1)
+
+
+class TestQualifyVolume(unittest.TestCase):
+    def test_loud_clips_are_turned_down_sooner_and_further(self):
+        from faily.modules import qualify as K
+        x = speechish(3.0, level=0.3)
+        with tempfile.TemporaryDirectory() as d:
+            path = write_wav(Path(d) / "c.wav", x)
+            level = K.speech_rms_db(*K._read(path))
+            got = K.analyze_volume(path, level - 4.5)                 # 4.5 dB too loud: flagged now (was 5 dB)
+            self.assertTrue(got["issues"])
+            self.assertAlmostEqual(got["gain_db"], -4.5 * K.REDUCE_FACTOR, delta=0.15)   # 25% further
+            quiet = K.analyze_volume(path, level + 4.5)               # too quiet keeps its 5 dB threshold
+            self.assertFalse(quiet["issues"])
+
+
+class TestQualifyCache(Sandboxed):
+    """modules/qualify_cache.py: a second QUALIFY run only checks new or changed clips."""
+
+    def test_remembered_until_the_clip_changes(self):
+        from faily.modules import qualify as K, qualify_cache as QC
+        from faily.modules.inflation_audit import Event
+        make_char("alice")
+        a = write_wav(P.CHARACTERS_DIR / "alice" / "refs" / "a.wav", speechish(2.0))
+        b = write_wav(P.CHARACTERS_DIR / "alice" / "refs" / "b.wav", speechish(2.0, seed=2))
+        clips = {"refs/a.wav": K.Clip("refs/a.wav", a, "Hello there.", "inflated"),
+                 "refs/b.wav": K.Clip("refs/b.wav", b, "Fine thanks.", "inflated")}
+        cache = QC.load("alice")
+        have, todo = QC.split(cache, "artifacts", clips)
+        self.assertEqual((have, todo), ({}, set(clips)))                     # first run: everything
+        audit = {"events": [Event(0.5, 0.8, "breath", -20.0, "inside")], "mute": [(0.5, 0.8)], "words": None}
+        QC.store(cache, "artifacts", clips, todo, {"refs/a.wav": audit})       # b: checked, nothing to report
+        QC.save("alice", cache)
+        have, todo = QC.split(QC.load("alice"), "artifacts", clips)
+        self.assertEqual(todo, set())                                        # second run: nothing to check
+        self.assertEqual(list(have), ["refs/a.wav"])
+        self.assertIsInstance(have["refs/a.wav"]["events"][0], Event)        # events come back as Events
+        self.assertEqual(have["refs/a.wav"]["events"][0].kind, "breath")
+        time.sleep(0.01)
+        write_wav(a, speechish(2.5))                                         # a was fixed (ACCEPT rewrote it)
+        clips["refs/b.wav"] = K.Clip("refs/b.wav", b, "Fine, thank you.", "inflated")   # b re-transcribed
+        clips["refs/c.wav"] = K.Clip("refs/c.wav", write_wav(P.CHARACTERS_DIR / "alice" / "refs" / "c.wav",
+                                                             speechish(1.0)), "New one.", "inflated")
+        have, todo = QC.split(QC.load("alice"), "artifacts", clips)
+        self.assertEqual(todo, set(clips))                                   # changed, re-transcribed, new
+        cache = QC.load("alice")
+        QC.store(cache, "artifacts", {"refs/c.wav": clips["refs/c.wav"]}, {"refs/c.wav"}, {})
+        self.assertEqual(list(cache["passes"]["artifacts"]), ["refs/c.wav"])  # entries for gone clips are dropped
+        QC.forget("alice")
+        self.assertEqual(QC.load("alice")["passes"], {})
+
+    def test_qualify_reuses_remembered_results(self):
+        import inspect
+        from faily.ui.tabs import qualify_dialog as QD
+        src = inspect.getsource(QD.open_qualify_dialog)
+        for want in ('cached("transcript"', 'cached("artifacts"', 'cached("scores"', "SP.refit_clip_score",
+                     "Check every clip again"):
+            self.assertIn(want, src)
 
 
 class TestHubUi(Sandboxed):

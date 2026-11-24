@@ -28,8 +28,10 @@ PRIMARY = "__primary__"          # key for a character's ref_audio (no ref_clips
 
 # ── tunables ─────────────────────────────────────────────────────────────────
 TARGET_RANGE = (-26.0, -18.0)    # auto target = the set's median speech level, kept in this range
-GAIN_FLAG_DB = 5.0               # flag clips this far from the target
-MAX_GAIN_DB = 12.0               # never boost / cut by more than this
+GAIN_FLAG_DB = 5.0               # flag clips this far from the target (too quiet)
+LOUD_FLAG_DB = 4.0               # ... or this far ABOVE it (too loud): 25% readier to turn a clip down
+REDUCE_FACTOR = 1.25             # suggested reductions are this much stronger (a loud clip ends up a little under the target)
+MAX_GAIN_DB = 12.0               # never boost / cut by more than this (cuts: x REDUCE_FACTOR)
 PEAK_CEILING = 0.9               # gain is capped so the peak stays under this
 QUIET_DB = -38.0                 # "very quiet" speech level
 CLIP_LEVEL = 0.99                # samples at/above this count as clipped
@@ -111,7 +113,7 @@ def analyze_volume(path: Path, target_db: float) -> dict | None:
     if level < QUIET_DB:
         issues.append(f"very quiet ({level:.0f} dBFS)")
     gain = target_db - level
-    if abs(gain) >= GAIN_FLAG_DB and not issues:
+    if not issues and (gain >= GAIN_FLAG_DB or -gain >= LOUD_FLAG_DB):
         issues.append(("too loud" if gain < 0 else "too quiet") + f" ({level:.0f} dBFS vs {target_db:.0f} target)")
     # What a clip with nothing wrong looks like — the review still shows it, as "no issue".
     fine = {
@@ -120,7 +122,9 @@ def analyze_volume(path: Path, target_db: float) -> dict | None:
     }
     if not issues:
         return fine
-    gain = float(np.clip(gain, -MAX_GAIN_DB, MAX_GAIN_DB))
+    if gain < 0:
+        gain *= REDUCE_FACTOR                      # turn loud (and clipped) clips down a little further
+    gain = float(np.clip(gain, -MAX_GAIN_DB * REDUCE_FACTOR, MAX_GAIN_DB))
     if peak > 0:                                   # never push the peak past the ceiling
         gain = min(gain, 20 * np.log10(PEAK_CEILING / peak))
     # A "too quiet" clip whose peaks already reach the ceiling can't be boosted;

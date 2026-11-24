@@ -31,19 +31,52 @@ import numpy as np
 MARKER_LINE = ("Why would I buy a new bike today, when they say the car is far from here? "
                "Then again, how about ten, down in town?")
 
+# Each marker: explicit "words", plus optional rules — "contains": pieces a word may contain (the
+# measurement then uses just that piece's share of the word: "yesterDAY", "tonIGHt", "arOUnd"), and
+# "ends": endings (every word ending in r / re has the r after a vowel, which is what R measures).
+# Words are matched after accent._words() normalisation: upper case, apostrophes kept (I'M, I'LL).
+_W = lambda s: set(s.split())
 MARKERS = {
-    "price": {"label": "PRICE GLIDE", "words": {"I", "MY", "WHY", "BUY", "BY", "HI", "HIGH", "EYE", "LIE", "TIE"},
-              "unit": "Hz", "what": "F2 rise through the vowel of “I / my / why / buy”"},
-    "face": {"label": "FACE ONSET", "words": {"DAY", "SAY", "THEY", "WAY", "MAY", "PAY", "PLAY", "STAY", "TODAY", "OKAY"},
-             "unit": "Hz", "what": "F1 at the start of the vowel in “day / say / they”"},
-    "r": {"label": "R COLOURING", "words": {"CAR", "FAR", "HERE", "THERE", "WHERE", "HER", "MORE", "FOR", "YOUR",
-                                            "WERE", "SURE", "HEAR", "YEAR", "NEAR", "STAR", "DOOR"},
-          "unit": "Hz", "what": "F3 dip at the end of “car / far / here”"},
-    "pinpen": {"label": "PIN–PEN", "words": {"TEN", "WHEN", "THEN", "PEN", "MEN", "AGAIN", "SPEND", "SEND", "END", "FRIEND"},
-               "kit": {"IS", "IN", "IT", "IF", "BIG", "SIX", "THIS", "WITH"},
-               "unit": "Hz", "what": "F1 gap between “ten / when / then” and “is / in / it”"},
-    "mouth": {"label": "MOUTH ONSET", "words": {"HOW", "NOW", "DOWN", "ABOUT", "OUT", "TOWN", "HOUSE", "AROUND", "LOUD"},
-              "unit": "Hz", "what": "F2 at the start of the vowel in “how / down / about”"},
+    "price": {"label": "PRICE GLIDE", "unit": "Hz", "what": "F2 rise through the vowel of “I / my / time / night”",
+              "words": _W("I I'M I'LL I'D I'VE MY MINE MYSELF BY BUY BYE WHY HI HIGH HIGHER EYE EYES LIE TIE PIE DIE "
+                          "TIME TIMES TINY TIDE TYPE NICE NINE KIND FIND FINE FINAL FIVE SIDE SIZE SIGN SIGH BITE BIKE "
+                          "PIPE MIND MILE HIDE HIKE ICE IDEA SKY SPY DRY CRY TRY FLY SHY DIET DIAL TIRED TIGER WIDE "
+                          "WIFE LIFE LIKE LIKED NIGHT TIMING DECIDE INSIDE OUTSIDE BESIDE ALIVE ARRIVE DRIVE PRICE TWICE "
+                          "ADVICE REPLY APPLY SUPPLY DESIGN"),
+              "contains": ("IGH",)},                   # night, right, light, might, tonight, bright…
+    "face": {"label": "FACE ONSET", "unit": "Hz", "what": "F1 at the start of the vowel in “day / say / they / make”",
+             "words": _W("SAY THEY WAY AWAY MAY MAYBE PAY PLAY STAY OKAY GREY GRAY OBEY CAKE MAKE TAKE BAKE LAKE "
+                         "LATE DATE GATE WAIT WEIGHT EIGHT GAME SAME NAME CAME FACE PLACE SPACE CASE BASE SAFE GAVE "
+                         "SAVE BRAVE WAVE TABLE PAPER BABY LADY CRAZY LAZY GREAT BREAK STEAK RAIN TRAIN PAIN PLAIN "
+                         "MAIL SAIL TAIL MADE PAID AFRAID STATE STAGE PAGE CHANGE STRANGE DANGER ACE RACE ATE SALE "
+                         "TAPE SHAPE GRAPE ESCAPE MISTAKE AWAKE"),
+             "contains": ("DAY",)},                    # day, today, yesterday, Sunday, days, birthday, holiday…
+    "r": {"label": "R COLOURING", "unit": "Hz", "what": "F3 dip at the end of “car / far / here / never”",
+          "words": _W("WORD WORDS WORK WORLD BIRD HEARD GIRL TURN LEARN FIRST THIRD EARLY HURT SHIRT START PARK "
+                      "PART HEART HARD CARD YARD FORM NORTH HORSE COURSE"),
+          "ends": ("R", "RE", "RS", "RES")},           # car, her, never, water, after, other, sure, more, care…
+    "pinpen": {"label": "PIN–PEN", "unit": "Hz", "what": "F1 gap between “ten / when / went” and “is / in / it”",
+               "words": _W("TEN WHEN THEN PEN MEN AGAIN SPEND SEND END FRIEND FRIENDS BEND LEND SENT WENT RENT TENT "
+                           "CENT SPENT MEANT TEMPT MEMBER ENTER CENTER CENTRE GENTLE TWENTY PLENTY SEVEN ELEVEN HEAVEN "
+                           "DENVER ENGINE ATTEND EXTEND INTEND DEPEND WEEKEND TEMPLE EMPTY HEN DEN"),
+               "kit": _W("IS IN IT IF BIG SIX THIS WITH PIN TIN WIN SIT HIT KID BIT FISH MISS KISS SHIP DID HIM "
+                         "GIVE LITTLE SISTER DINNER WINTER LIST GIFT PICK QUICK SICK THICK STILL WILL FILL HILL "
+                         "INTO VISIT CITY MINUTE")},
+    "mouth": {"label": "MOUTH ONSET", "unit": "Hz", "what": "F2 at the start of the vowel in “how / down / about”",
+              "words": _W("HOW NOW DOWN TOWN HOUSE LOUD MOUTH SOUTH COUCH CLOUD PROUD ALLOW COW WOW HOUR OUR POWER "
+                          "TOWER FLOWER SHOWER TOWEL BROWN CROWN DOUBT COUNT AMOUNT MOUNTAIN OUNCE BOUNCE"),
+              "contains": ("OUND", "OUT")},             # found, around, sound, ground, about, without, shout…
+}
+# Where each flag fires (relative to the reference: the base voice saying the same words). Tuned ~20%
+# more sensitive than the first version (2026-11-24, at the user's request). The accent score uses the
+# same lines: half-way to a flag still scores 100, at the flag 50.
+FLAG_AT = {
+    "price": 0.6,           # glide below 60% of the reference's
+    "face": 75.0,           # vowel starts > 75 Hz more open (F1)
+    "r": 0.6,               # r dip below 60% of the reference's
+    "pinpen": 0.42,         # "ten" vs "in" gap below 42% of the reference's (0.5 flagged the American controls:
+                            # Lessac's gap is 49% of Amy's — two American voices differ that much here)
+    "mouth": 200.0,         # vowel starts > 200 Hz further forward (F2)
 }
 RECORDING_CLIPS = 30                # recordings searched for marker words (baseline)
 PAD_BEFORE, PAD_AFTER = 0.06, 0.12  # widen the aligner's character spikes into the word, never past a neighbour
@@ -113,34 +146,67 @@ def _segment(t: np.ndarray, F: np.ndarray, a: float, b: float) -> np.ndarray:
     return F[m]
 
 
-def _all_words() -> set[str]:
-    return set().union(*(m["words"] | m.get("kit", set()) for m in MARKERS.values()))
+def match(word: str, marker: str) -> tuple[float, float] | None:
+    """If `word` counts for `marker`, the stretch of it to measure (fractions of the word, by letters) —
+    (0, 1) for a listed word or an ending rule, just the piece for a "contains" rule — else None."""
+    m = MARKERS[marker]
+    if word in m["words"]:
+        return 0.0, 1.0
+    for piece in m.get("contains", ()):
+        if piece in word:
+            return _part_of(word, piece)
+    if any(word.endswith(e) for e in m.get("ends", ())) and len(word) >= 3 and word[-3] not in "R":
+        return 0.0, 1.0
+    return None
+
+
+def is_marker(word: str, marker: str) -> bool:
+    return match(word, marker) is not None
+
+
+def _part_of(word: str, piece: str) -> tuple[float, float]:
+    """Where `piece` sits inside `word`, as a fraction of its letters — the stretch of the word's frames
+    that holds it ("YESTERDAY": the last third). (0, 1) when the word IS the piece."""
+    i = word.find(piece)
+    if i < 0 or word == piece:
+        return 0.0, 1.0
+    return i / len(word), min(1.0, (i + len(piece)) / len(word))
+
+
+def _has_markers(words: list[str]) -> bool:
+    return any(is_marker(w, k) for w in words for k in MARKERS) or bool(set(words) & MARKERS["pinpen"]["kit"])
 
 
 def marker_values(t: np.ndarray, F: np.ndarray, windows: list[tuple[str, float, float]]) -> dict[str, list[float]]:
-    """Raw values per marker word. pin-pen keeps its two vowel groups apart ("pinpen" = the DRESS-before-n
-    F1s, "kit" = the KIT F1s); summarize() turns them into the gap."""
+    """Raw values per marker word, each measured on the stretch of the word `match` names. pin-pen keeps its
+    two vowel groups apart ("pinpen" = the DRESS-before-n F1s, "kit" = the KIT F1s); summarize() turns them
+    into the gap."""
     out: dict[str, list[float]] = {k: [] for k in MARKERS}
     out["kit"] = []
+
+    def part(seg, a0, a1):
+        lo = int(a0 * len(seg))
+        return seg[lo: max(lo + 1, int(np.ceil(a1 * len(seg))))]
+
+    def frac(seg, a, b):
+        lo = int(a * len(seg))
+        return seg[lo: max(lo + 1, int(b * len(seg)))]
+
     for word, a, b in windows:
         seg = _segment(t, F, a, b)
         if len(seg) < 4:
             continue
-        q = lambda frac: seg[min(len(seg) - 1, int(frac * len(seg)))]
-        if word in MARKERS["price"]["words"]:
-            out["price"].append(float(np.median(seg[int(0.7 * len(seg)):, 1]) - np.median(seg[: max(1, int(0.3 * len(seg))), 1])))
-        if word in MARKERS["face"]["words"]:
-            early = seg[int(0.15 * len(seg)): max(int(0.15 * len(seg)) + 1, int(0.4 * len(seg)))]
-            out["face"].append(float(np.median(early[:, 0])))
-        mid = seg[int(0.25 * len(seg)): max(int(0.25 * len(seg)) + 1, int(0.6 * len(seg)))]
-        if word in MARKERS["pinpen"]["words"]:
-            out["pinpen"].append(float(np.median(mid[:, 0])))
+        if (m := match(word, "price")) is not None and len(v := part(seg, *m)) >= 3:
+            out["price"].append(float(np.median(v[int(0.7 * len(v)):, 1]) - np.median(v[: max(1, int(0.3 * len(v))), 1])))
+        if (m := match(word, "face")) is not None and len(v := part(seg, *m)) >= 3:
+            out["face"].append(float(np.median(frac(v, 0.15, 0.4)[:, 0])))
+        if match(word, "pinpen") is not None:
+            out["pinpen"].append(float(np.median(frac(seg, 0.25, 0.6)[:, 0])))
         if word in MARKERS["pinpen"]["kit"]:
-            out["kit"].append(float(np.median(mid[:, 0])))
-        if word in MARKERS["mouth"]["words"]:
-            onset = seg[int(0.1 * len(seg)): max(int(0.1 * len(seg)) + 1, int(0.35 * len(seg)))]
-            out["mouth"].append(float(np.median(onset[:, 1])))
-        if word in MARKERS["r"]["words"]:
+            out["kit"].append(float(np.median(frac(seg, 0.25, 0.6)[:, 0])))
+        if (m := match(word, "mouth")) is not None and len(v := part(seg, *m)) >= 3:
+            out["mouth"].append(float(np.median(frac(v, 0.1, 0.35)[:, 1])))
+        if match(word, "r") is not None:
             head = seg[: max(1, int(0.4 * len(seg))), 2]
             tail = seg[int(0.6 * len(seg)):, 2]
             if len(tail):
@@ -153,7 +219,7 @@ def measure_clip(path: Path, text: str) -> dict[str, list[float]]:
     import librosa
     import soundfile as sf
 
-    if not set(_words(text)) & _all_words():
+    if not _has_markers(_words(text)):
         return {k: [] for k in list(MARKERS) + ["kit"]}
     x, sr = sf.read(str(path), dtype="float32")
     if x.ndim > 1:
@@ -182,7 +248,7 @@ def summarize(per_clip: list[dict[str, list[float]]]) -> dict:
 def baseline(clips: list[tuple[Path, str]]) -> dict:
     """The markers in the character's recordings: up to RECORDING_CLIPS clips whose transcripts have
     marker words."""
-    use = [(p, t) for p, t in clips if t and set(_words(t)) & _all_words()]
+    use = [(p, t) for p, t in clips if t and _has_markers(_words(t))]
     per = []
     for p, t in use[:RECORDING_CLIPS]:
         try:
@@ -225,25 +291,25 @@ def compare(acc: dict | None, ref: dict | None, ref_label: str = "the base voice
             r = None                                       # the reference doesn't show this marker clearly
         if v is not None and r is not None:
             if k == "price":
-                if ratio_close(v, r) < 0.5:
+                if ratio_close(v, r) < FLAG_AT["price"]:
                     row["flag"] = (f"“I / my / why” barely glide ({v:.0f} Hz vs {r:.0f} for {ref_label}) — a flat "
                                    "“ah” (Southern / Appalachian)")
             elif k == "face":
                 d = v - r
-                if d > 90:
+                if d > FLAG_AT["face"]:
                     row["flag"] = (f"“day / say” start {d:.0f} Hz more open than {ref_label}'s — toward “die” "
-                                   "(Australian, or the Southern vowel shift)")
+                                   "(Australian / British, or the Southern vowel shift)")
             elif k == "r":
-                if ratio_close(v, r) < 0.5:
+                if ratio_close(v, r) < FLAG_AT["r"]:
                     row["flag"] = (f"the r in “car / far / here” is weak ({v:.0f} Hz dip vs {r:.0f} for {ref_label}) "
                                    "— dropped r (Australian / British)")
             elif k == "pinpen":
-                if ratio_close(max(v, 1.0), r) < 0.4:
+                if ratio_close(max(v, 1.0), r) < FLAG_AT["pinpen"]:
                     row["flag"] = (f"“ten / when” sound like “tin / win” (vowel gap {v:.0f} Hz vs {r:.0f} for "
                                    f"{ref_label}) — the pin–pen merger (Southern / Appalachian)")
             elif k == "mouth":
                 d = v - r
-                if d > 250:
+                if d > FLAG_AT["mouth"]:
                     row["flag"] = (f"“how / down” start {d:.0f} Hz further forward than {ref_label}'s — “haow” "
                                    "(Southern / Appalachian)")
             measured += 1
@@ -256,7 +322,7 @@ def compare(acc: dict | None, ref: dict | None, ref_label: str = "the base voice
 # ── single clips (the qualify screen) ────────────────────────────────────────
 
 def has_markers(text: str) -> bool:
-    return bool(set(_words(text)) & _all_words())
+    return _has_markers(_words(text))
 
 
 def check_clip(path: Path, text: str, ref_onnx: Path, ref_label: str, tmp_dir: Path) -> dict | None:
@@ -274,7 +340,8 @@ def check_clip(path: Path, text: str, ref_onnx: Path, ref_label: str, tmp_dir: P
     out = compare(mine, ref, ref_label)
     out["score"] = score(mine, ref)["score"]
     out["ref_label"] = ref_label
-    out["words"] = sorted(set(_words(text)) & _all_words())
+    out["words"] = sorted(w for w in set(_words(text)) if any(is_marker(w, k) for k in MARKERS)
+                          or w in MARKERS["pinpen"]["kit"])
     return out
 
 
@@ -321,16 +388,10 @@ def audit_clips(clips: list[tuple[str, Path, str]], on_progress=None, cancel: li
 # 1.5x past it 0. (Lessac vs Amy scores ~93 this way; a plain closeness score gave it 43.)
 
 def _drift(k: str, v: float, r: float) -> float:
-    if k == "price":
-        return max(0.0, 1 - v / r) / 0.5                    # flag at ratio 0.5
-    if k == "face":
-        return max(0.0, v - r) / 90.0                       # flag at +90 Hz
-    if k == "r":
-        return max(0.0, 1 - v / r) / 0.5                    # flag at ratio 0.5
-    if k == "pinpen":
-        return max(0.0, 1 - max(v, 0.0) / r) / 0.6          # flag at ratio 0.4
-    if k == "mouth":
-        return max(0.0, v - r) / 250.0                      # flag at +250 Hz
+    if k in ("price", "r", "pinpen"):                       # flag below a ratio of the reference
+        return max(0.0, 1 - max(v, 0.0) / r) / (1 - FLAG_AT[k])
+    if k in ("face", "mouth"):                              # flag above a difference from it
+        return max(0.0, v - r) / FLAG_AT[k]
     return 0.0
 
 

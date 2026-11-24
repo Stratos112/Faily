@@ -20,6 +20,7 @@ from faily.modules import qualify as K
 from faily.modules import inflation_audit as PA
 from faily.modules import autoqualify as AQ
 from faily.modules import sample_platter as SP
+from faily.modules import qualify_cache as QC
 from faily.modules.importer import commit_stage, discard_stage
 from faily.ui.components import bind_play, play_url, show_error
 from faily.ui.tabs.qualify_sections import ClipEditor
@@ -66,6 +67,8 @@ def _headline(suggestions: dict[str, dict], clip: K.Clip, staging: bool) -> str:
         overall = (sc.get("fit") or {}).get("overall")
         if overall is not None and overall < SP.CLIP_ATTENTION:
             parts.append(f"low fit ({overall:.0f})")
+        if SP.accent_delete(sc) is not None:
+            parts.append(f"accent drift ({SP.accent_delete(sc):.0f}/100) — delete?")
         if flags:
             parts.append(f"accent: {len(flags)} marker{'s' if len(flags) != 1 else ''} flagged")
     tr = suggestions.get("transcript")
@@ -83,7 +86,7 @@ def _needs_attention(sug: dict[str, dict]) -> bool:
         if p == "scores":
             # recordings are scored for information only — they ARE the yardstick (and score low on clarity)
             if r.get("inflated") and not r.get("skipped") and (
-                    (r.get("accent") or {}).get("flags")
+                    (r.get("accent") or {}).get("flags") or SP.accent_delete(r) is not None
                     or ((r.get("fit") or {}).get("overall") is not None and r["fit"]["overall"] < SP.CLIP_ATTENTION)):
                 return True
             continue
@@ -167,6 +170,7 @@ def open_qualify_dialog(char_name: str, on_done=lambda: None, staging: dict | No
     _PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
 
     include_clean = None
+    recheck = None
     scope = None
 
     # ── layout ───────────────────────────────────────────────────────────
@@ -220,6 +224,10 @@ def open_qualify_dialog(char_name: str, on_done=lambda: None, staging: dict | No
                          "generated clips.").classes("text-[#555] font-mono text-[10px]")
             else:
                 scope = None
+            recheck = ui.checkbox("Check every clip again (ignore remembered results)", value=False).props(
+                "dense color=amber").classes("font-mono text-[11px] text-[#888]").tooltip(
+                "Transcripts, noises and scores are remembered per clip, so a second run only checks new or changed "
+                "clips. Tick this to check them all from scratch.")
             include_clean = None if staging else ui.checkbox(
                 "Also step through clips with no issues", value=False,
             ).props("dense color=amber").classes("font-mono text-[11px] text-[#888] mt-1").tooltip(
@@ -360,6 +368,11 @@ def open_qualify_dialog(char_name: str, on_done=lambda: None, staging: dict | No
                 )
         if audit and audit["recommend_delete"]:
             ui.label(f"Recommended: delete this clip — {audit['reason']}.").classes("text-red-400 font-mono text-[11px]")
+        drift = SP.accent_delete(sc)
+        if drift is not None:
+            ui.label(f"Recommended: delete this clip — its accent is {100 - drift:.0f}% off the reference "
+                     f"(accent score {drift:.0f}; under {SP.ACCENT_DELETE:.0f} is flagged). See SCORES below.").classes(
+                "text-red-400 font-mono text-[11px]")
 
         # every editable characteristic, as a section: open + ticked if there's a suggested change,
         # collapsed (but editable) if not
@@ -406,7 +419,8 @@ def open_qualify_dialog(char_name: str, on_done=lambda: None, staging: dict | No
             ui.space()
             if key != K.PRIMARY:
                 ui.button("DELETE CLIP", icon="delete_outline", on_click=lambda: _delete(key)).props(
-                    "color=negative unelevated" if audit and audit["recommend_delete"] else "flat color=negative"
+                    "color=negative unelevated" if (audit and audit["recommend_delete"]) or drift is not None
+                    else "flat color=negative"
                 ).classes("font-mono tracking-widest").tooltip(
                     "Remove this clip from the character (kept in refs_trash/)"
                 )
@@ -480,27 +494,56 @@ def open_qualify_dialog(char_name: str, on_done=lambda: None, staging: dict | No
                 "  (loads the aligner — can take ~30 s)" if i == 0 else "")
 
         def run_checks():
-            out = K.analyze_all(char_name, generic, None, on_progress, cancel, keys=keys) if generic else {}
+            # The expensive checks are remembered per clip (modules/qualify_cache.py): only new or changed clips
+            # are checked again, unless "check every clip again" is ticked.
+            fresh = bool(recheck is not None and recheck.value)
+            cache = QC.load(char_name) if not fresh else {"version": QC.VERSION, "passes": {}}
+            mine = {k: c for k, c in clips.items() if k in keys}
+            remembered = {}
+
+            def cached(pass_name: str, compute) -> dict:
+                have, todo = QC.split(cache, pass_name, mine)
+                remembered[pass_name] = len(mine) - len(todo)
+                new = compute(todo) if todo else {}
+                if not cancel[0]:                      # a stopped run can't tell "fine" from "never reached"
+                    QC.store(cache, pass_name, mine, todo, new)
+                    QC.save(char_name, cache)
+                return {**have, **new}
+
+            quick = tuple(p for p in generic if p not in QC.CACHED)
+            out = K.analyze_all(char_name, quick, None, on_progress, cancel, keys=keys) if quick else {}
+            if "transcript" in generic and not cancel[0]:
+                out["transcript"] = cached("transcript", lambda todo: K.analyze_all(
+                    char_name, ("transcript",), None, on_progress, cancel, keys=todo).get("transcript", {}))
             if do_audit and not cancel[0]:
-                out["artifacts"] = PA.audit_character(char_name, on_audit, cancel, keys=keys)
-                # Inflated clips: cut points and stray sounds come from aligning the script to
-                # the audio, exactly as AUTO-QUALIFY does, so this screen agrees with it.
-                inflated = [(k, c.audio, c.transcript) for k, c in clips.items()
-                            if k in keys and c.source == "inflated" and c.transcript.strip()]
-                if inflated and not cancel[0]:
-                    AQ.refine_audits(out["artifacts"], inflated, on_refine, cancel)
+                def audit(todo):
+                    found = PA.audit_character(char_name, on_audit, cancel, keys=todo)
+                    # Inflated clips: cut points and stray sounds come from aligning the script to
+                    # the audio, exactly as AUTO-QUALIFY does, so this screen agrees with it.
+                    inflated = [(k, c.audio, c.transcript) for k, c in clips.items()
+                                if k in todo and c.source == "inflated" and c.transcript.strip()]
+                    if inflated and not cancel[0]:
+                        AQ.refine_audits(found, inflated, on_refine, cancel)
+                    return found
+                out["artifacts"] = cached("artifacts", audit)
             if do_scores and not cancel[0]:
-                # the sample platter's scores, per clip, against the recordings (accent: inflated clips only)
-                todo = [(k, c.audio, c.transcript, c.source == "inflated") for k, c in clips.items()
-                        if k in keys and c.transcript.strip()]
+                # the sample platter's scores, per clip, against the recordings (accent: inflated clips only);
+                # staged clips (fresh imports / generated clips) are scored against the character they're joining
+                target_char = (staging or {}).get("target") or char_name
 
                 def on_scores(i, n, name):
                     prog["frac"] = i / max(n, 1)
-                    prog["text"] = f"scores (clarity, voice, melody, accent…) · {i + 1}/{n} · {name}" + (
-                        "  (measures the recordings first)" if i == 0 else "")
-                # staged clips (fresh imports / generated clips) have no recordings of their own: score them
-                # against the character they're joining
-                out["scores"] = SP.score_clips((staging or {}).get("target") or char_name, todo, on_scores, cancel)
+                    prog["text"] = (f"scores (clarity, voice, melody, accent…) · {i + 1}/{n} new · {name}"
+                                    + (f"  ({remembered.get('scores', 0)} remembered)" if remembered.get("scores") else ""))
+
+                def score(todo):
+                    work = [(k, c.audio, c.transcript, c.source == "inflated") for k, c in clips.items()
+                            if k in todo and c.transcript.strip()]
+                    return SP.score_clips(target_char, work, on_scores, cancel)
+                scores = cached("scores", score)
+                target, W = SP.target_metrics(target_char), SP.current_weights()
+                out["scores"] = {k: SP.refit_clip_score(v, target, W) for k, v in scores.items()}
+            out["_remembered"] = remembered
             return out
 
 
@@ -524,6 +567,10 @@ def open_qualify_dialog(char_name: str, on_done=lambda: None, staging: dict | No
             progress_box.set_visibility(False)
             intro_box.set_visibility(True)
             return
+        rem = found.pop("_remembered", {}) if isinstance(found, dict) else {}
+        if any(rem.values()):
+            ui.notify("Remembered from earlier runs (only new or changed clips were checked): " + ", ".join(
+                f"{_TITLES[p].lower()} {n}" for p, n in rem.items() if n), timeout=5000)
         by_clip.clear()
         for p in passes:
             for k, sug in found.get(p, {}).items():

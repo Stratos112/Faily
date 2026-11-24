@@ -1014,6 +1014,15 @@ def accent_check(cfg: dict, state: dict) -> dict | None:
 
 # ── single clips (the qualify screen's SCORES section) ───────────────────────
 CLIP_ATTENTION = 50.0              # an inflated clip whose overall is under this comes up for review
+ACCENT_DELETE = 85.0               # an inflated clip whose accent score is under this (~15% off) is recommended for deletion
+
+
+def accent_delete(entry: dict | None) -> float | None:
+    """The clip's accent score if it's low enough to recommend deleting the clip, else None."""
+    if not entry or not entry.get("inflated") or entry.get("skipped"):
+        return None
+    sc = (entry.get("accent") or {}).get("score")
+    return sc if sc is not None and sc < ACCENT_DELETE else None
 
 
 def score_clips(char_name: str, clips: list[tuple[str, Path, str, bool]], on_progress=None,
@@ -1045,15 +1054,26 @@ def score_clips(char_name: str, clips: list[tuple[str, Path, str, bool]], on_pro
                 else:
                     acc = accent.check_clip(Path(path), text, ref[0], ref[1], TMP_DIR / "accent_ref") or \
                         {"skipped": "no marker words in this line"}
-            summ = summarize([m])
-            f = fit(summ, target, 0 if flags else 1, 1,
-                    accent={"score": acc.get("score")} if acc and not acc.get("skipped") else None, weights=W)
-            summ.pop("ltas", None)
-            out[key] = {"fit": f, "summary": summ, "issues": flags, "inflated": inflated, "accent": acc, "target": {
-                k: target.get(k) for k in ("pitch", "pitch_range", "wps", "sib", "creak", "cer", "match_ceiling")}}
+            entry = {"summary": summarize([m]), "issues": flags, "inflated": inflated, "accent": acc}
+            out[key] = refit_clip_score(entry, target, W)
         except Exception as exc:                       # noqa: BLE001
             out[key] = {"skipped": f"couldn't measure: {str(exc)[:160]}"}
     return out
+
+
+def refit_clip_score(entry: dict, target: dict, weights: dict | None = None) -> dict:
+    """(Re)compute one clip's fit from its stored measurements — the summary keeps its spectrum — so a
+    remembered score follows the current weights and recordings without measuring the clip again."""
+    if entry.get("skipped") or not entry.get("summary"):
+        return entry
+    acc = entry.get("accent") or {}
+    usable = acc.get("score") if not acc.get("skipped") else None
+    entry["fit"] = fit(entry["summary"], target, 0 if entry.get("issues") else 1, 1,
+                       accent={"score": usable} if usable is not None else None, weights=weights or current_weights())
+    entry["target"] = {k: target.get(k) for k in ("pitch", "pitch_range", "wps", "sib", "creak", "cer", "match_ceiling")}
+    return entry
+
+
 
 
 # ── the blend: inflation data generated from several configurations ──────────
