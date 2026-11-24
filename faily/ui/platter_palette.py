@@ -53,6 +53,23 @@ def fill_radius(score: float, r0: float, r1: float) -> float:
     return r0 + (r1 - r0) * s ** CONTRAST
 
 
+UNCOUNTED_SHARE = 0.04             # a category with no lights still gets this much of the ring (dimmed)
+
+
+def slice_spans(weights: dict) -> dict[str, float]:
+    """Degrees per category: its share of the weights, but never less than UNCOUNTED_SHARE, so every
+    score stays visible even when the user gave it no lights (it's drawn dimmed, as not counting)."""
+    raw = {k: max(0.0, weights.get(k, 0.0)) for k in FIT_WEIGHTS}
+    total = sum(raw.values())
+    shares = {k: (v / total if total else 1 / len(raw)) for k, v in raw.items()}
+    zero = [k for k, v in raw.items() if v <= 0] if total else []
+    room = 1.0 - UNCOUNTED_SHARE * len(zero)
+    return {k: 360 * (UNCOUNTED_SHARE if k in zero else shares[k] * room) for k in FIT_WEIGHTS}
+
+
+EQUAL_WEIGHTS = {k: 1 / len(FIT_WEIGHTS) for k in FIT_WEIGHTS}   # the qualify wizard's rose: every score an equal slice
+
+
 def rose_svg(fit: dict, size: int = 96, *, pending: str | None = None, dashed: bool = False,
              weights: dict | None = None) -> str:
     """The glyph for one setup's fit parts. pending ("waiting" / "sampling…") draws an empty dab."""
@@ -67,20 +84,19 @@ def rose_svg(fit: dict, size: int = 96, *, pending: str | None = None, dashed: b
         return "".join(out)
     a = 0.0
     W = weights or FIT_WEIGHTS
-    for key in FIT_WEIGHTS:
+    for key, span in slice_spans(W).items():
         w = W.get(key, 0.0)
-        span = w * 360
-        if span <= 0:
-            continue
         col = PART_COLORS[key]
         v = fit.get(key)
-        tip = f"{FIT_LABELS[key]}: {v if v is not None else 'not measured'} / 100 · counts {round(w * 100)}% of the overall"
+        counted = w > 0
+        tip = (f"{FIT_LABELS[key]}: {v if v is not None else 'not measured'} / 100 · "
+               + (f"counts {round(w * 100)}% of the overall" if counted else "counts 0% (no lights) — shown, not counted"))
         out.append(f'<g><title>{html.escape(tip)}</title>'
-                   f'<path d="{_wedge(c, c, r0, r1, a, a + span)}" fill="{col}" fill-opacity="0.16" '
+                   f'<path d="{_wedge(c, c, r0, r1, a, a + span)}" fill="{col}" fill-opacity="{0.16 if counted else 0.07}" '
                    f'stroke="{SURFACE}" stroke-width="2"/>')
         if v is not None and v > 0:
             out.append(f'<path d="{_wedge(c, c, r0, fill_radius(v, r0, r1), a, a + span)}" fill="{col}" '
-                       f'stroke="{SURFACE}" stroke-width="2"/>')
+                       f'fill-opacity="{1 if counted else 0.4}" stroke="{SURFACE}" stroke-width="2"/>')
         out.append("</g>")
         a += span
     overall = fit.get("overall")

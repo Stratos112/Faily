@@ -3169,6 +3169,21 @@ class TestAccent(unittest.TestCase):
         self.assertFalse(QD._needs_attention(recording))                  # the yardstick itself: information only
         self.assertFalse(QD._needs_attention({"scores": {"skipped": "couldn't measure"}}))
 
+    def test_the_qualify_rose_gives_every_score_an_equal_slice(self):
+        import inspect
+        from faily.ui import platter_palette as PP
+        from faily.ui.tabs import qualify_dialog as QD, qualify_sections as QS
+        self.assertIn("weights=PP.EQUAL_WEIGHTS", inspect.getsource(QD.open_qualify_dialog))
+        self.assertIn("weights=PP.EQUAL_WEIGHTS", inspect.getsource(QS.ClipEditor._scores))
+        svg = PP.rose_svg({k: 60.0 for k in PP.EQUAL_WEIGHTS}, 96, weights=PP.EQUAL_WEIGHTS)
+        self.assertEqual(svg.count("<title>"), 8)                          # all eight, even if some have no lights
+
+    def test_staged_clips_are_scored_against_the_character_they_join(self):
+        import inspect
+        from faily.ui.tabs import qualify_dialog as QD
+        src = inspect.getsource(QD.open_qualify_dialog)
+        self.assertIn('SP.score_clips((staging or {}).get("target") or char_name', src)
+
     def test_score_clips_measures_like_a_platter_node(self):
         from faily.modules import sample_platter as SP
         meas = {"ltas": list(np.linspace(-1, 1, 64)), "dur": 2.0, "words": 5, "pitch": 250.0, "pitch_range": 5.0,
@@ -3657,6 +3672,32 @@ class TestHubUi(Sandboxed):
                 handle_event(l.handler, GenericEventArguments(sender=base_dab, client=client, args={}))
         texts = " ".join(e.text for e in client.elements.values() if isinstance(getattr(e, "text", None), str))
         self.assertIn("BASE VOICE — Amy", texts)
+        ID._SESSIONS.pop("alice", None)
+
+    @regression("Reloading the page during the review of freshly generated clips lost the way back to them: the wizard "
+                "closes (deleting its session) when it hands the clips to the review, and nothing pointed at the stage.",
+                "Keep stage_inflated(target=) recording the character, unfinished_reviews() finding it, and the wizard "
+                "offering RESUME REVIEW.")
+    def test_unfinished_review_of_generated_clips_is_offered_again(self):
+        from faily.modules import inflation as inf, importer as IM
+        from faily.ui.tabs import inflation_dialog as ID
+        make_mixed("alice")
+        ID._SESSIONS.pop("alice", None)
+        d = SANDBOX / "_fixtures" / "gen"
+        cands = [inf.InflatedCandidate("nasals", f"Generated line {i}.", write_wav(d / f"g{i}.wav", speechish(2.0, seed=i)),
+                                       backend="chatterbox", batch="B1") for i in range(3)]
+        stage = IM.stage_inflated(cands, "", "alice")
+        self.assertEqual([r["stage"] for r in IM.unfinished_reviews("alice")], [stage])
+        self.assertEqual(IM.unfinished_reviews("alice")[0]["clips"], 3)
+        self.assertEqual(IM.unfinished_reviews("bob"), [])
+        other = IM.stage_inflated(cands[:1])                                   # no target recorded: not offered
+        self.assertNotIn(other, [r["stage"] for r in IM.unfinished_reviews("alice")])
+        html, client = self.render_wizard("alice")
+        texts = " ".join(e.text for e in client.elements.values() if isinstance(getattr(e, "text", None), str))
+        self.assertIn("UNFINISHED REVIEW", texts)
+        self.assertIn("RESUME REVIEW", texts)
+        self.assertIn("3 generated clips for alice", texts)
+        IM.discard_stage(stage); IM.discard_stage(other)
         ID._SESSIONS.pop("alice", None)
 
     def test_discarding_starts_clean(self):
@@ -4536,6 +4577,23 @@ class TestSamplePlatter(Sandboxed):
         self.assertLess(reach(30), 0.1)                                   # weak scores sit near the middle
         self.assertGreater(reach(90) - reach(60), 0.3 * 1.4)             # gaps up high are wider than the scores' gap
         self.assertEqual(reach(150), 1.0)                                  # clamped
+
+    @regression("With some categories at 0 lights, the rose dropped their slices, so it didn't match the SCORES bars "
+                "(eight scores, only four slices).",
+                "Keep platter_palette.slice_spans giving every category at least UNCOUNTED_SHARE of the ring (drawn dimmed).")
+    def test_every_category_keeps_a_slice_even_with_no_lights(self):
+        from faily.ui import platter_palette as PP
+        w = {"clarity": 0.65, "match": 0.05, "sibilance": 0.05, "accent": 0.25}       # melody / pitch / pace / creak: 0
+        spans = PP.slice_spans(w)
+        self.assertEqual(set(spans), set(self.SP.FIT_WEIGHTS))
+        self.assertAlmostEqual(sum(spans.values()), 360.0)
+        for k in ("melody", "pitch", "pace", "creak"):
+            self.assertAlmostEqual(spans[k], 360 * PP.UNCOUNTED_SHARE)
+        self.assertAlmostEqual(spans["clarity"] / spans["accent"], 0.65 / 0.25)       # counted ones keep their ratio
+        svg = PP.rose_svg({k: 50.0 for k in self.SP.FIT_WEIGHTS}, 96, weights=w)
+        self.assertEqual(svg.count("<title>"), 8)
+        self.assertIn("shown, not counted", svg)
+        self.assertAlmostEqual(sum(PP.slice_spans(self.SP.DEFAULT_WEIGHTS).values()), 360.0)
 
     def test_graph_layout_separates_nodes_and_keeps_pinned_ones(self):
         import math

@@ -250,7 +250,7 @@ def open_qualify_dialog(char_name: str, on_done=lambda: None, staging: dict | No
             review_bar = ui.linear_progress(value=0, show_value=False, size="3px").props(
                 "color=amber track-color=grey-10"
             )
-            item_box = ui.column().classes("w-full gap-2 min-h-[220px]")
+            item_box = ui.column().classes("w-full gap-2 min-h-[220px] relative")
         review_box.set_visibility(False)
 
         with ui.row().classes("w-full justify-end"):
@@ -338,7 +338,16 @@ def open_qualify_dialog(char_name: str, on_done=lambda: None, staging: dict | No
         audit = sug.get("artifacts")
         generated = clip.source == "inflated"
 
-        with ui.row().classes("w-full items-center gap-2 flex-nowrap"):
+        sc = sug.get("scores") or {}
+        if sc.get("fit") and not sc.get("skipped"):
+            from faily.ui import platter_palette as PP
+            # its own rose: every score an equal slice (the platter's rose sizes slices by the lights)
+            ui.html(PP.rose_svg(sc["fit"], 92, weights=PP.EQUAL_WEIGHTS), sanitize=False).style(
+                "position:absolute;top:-16px;right:-16px;z-index:5;line-height:0;"
+                "filter:drop-shadow(0 0 10px rgba(0,0,0,0.8));").classes("rounded-full").tooltip(
+                f"Every score as an equal slice. Middle: the overall fit {sc['fit'].get('overall', 0):.0f}, weighted by "
+                "your score lights. The SCORES section below has the details.")
+        with ui.row().classes("w-full items-center gap-2 flex-nowrap" + (" pr-24" if sc.get("fit") else "")):
             btn = ui.button(icon="play_arrow").props("round flat color=amber")
             bind_play(btn, url=_url(clip.audio))
             with ui.column().classes("gap-0 min-w-0 flex-grow"):
@@ -489,7 +498,9 @@ def open_qualify_dialog(char_name: str, on_done=lambda: None, staging: dict | No
                     prog["frac"] = i / max(n, 1)
                     prog["text"] = f"scores (clarity, voice, melody, accent…) · {i + 1}/{n} · {name}" + (
                         "  (measures the recordings first)" if i == 0 else "")
-                out["scores"] = SP.score_clips(char_name, todo, on_scores, cancel)
+                # staged clips (fresh imports / generated clips) have no recordings of their own: score them
+                # against the character they're joining
+                out["scores"] = SP.score_clips((staging or {}).get("target") or char_name, todo, on_scores, cancel)
             return out
 
 

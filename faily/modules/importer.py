@@ -8,6 +8,7 @@ touches a real character until commit_stage().
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import time
 import uuid
@@ -54,10 +55,12 @@ def stage_slices(slices: list[tuple[Path, Slice]], source: Path) -> str:
     return name
 
 
-def stage_inflated(candidates: list, name_hint: str = "") -> str:
+def stage_inflated(candidates: list, name_hint: str = "", target: str | None = None) -> str:
     """Stage freshly inflated clips (InflatedCandidates) so they can go through the
     same qualification as an import before joining the pool. Their script is the transcript;
-    source/category are kept so they are still inflated data after commit_stage()."""
+    source/category are kept so they are still inflated data after commit_stage(). `target` (the
+    character they're for) is recorded so an unfinished review can be resumed after a reload
+    (unfinished_reviews)."""
     purge_old_stages()
     name = f"{STAGE_PREFIX}{uuid.uuid4().hex[:8]}"
     d = C.CHARACTERS_DIR / name
@@ -73,8 +76,32 @@ def stage_inflated(candidates: list, name_hint: str = "") -> str:
         })
     (d / "config.json").write_text(json.dumps({
         "name": name, "created": datetime.now().isoformat(), "ref_clips": clips,
+        **({"stage_target": target, "stage_kind": "inflated"} if target else {}),
     }, indent=2))
     return name
+
+
+def unfinished_reviews(target: str) -> list[dict]:
+    """Staged inflated clips for `target` whose review was never finished (page reloaded, server
+    restarted): [{"stage", "clips", "created"}], newest first. They stay on disk for 24 h after their
+    last change (purge_old_stages)."""
+    out = []
+    for d in C.CHARACTERS_DIR.glob(f"{STAGE_PREFIX}*"):
+        try:
+            cfg = json.loads((d / "config.json").read_text())
+        except (OSError, ValueError):
+            continue
+        if cfg.get("stage_target") == target and cfg.get("stage_kind") == "inflated" and cfg.get("ref_clips"):
+            out.append({"stage": d.name, "clips": len(cfg["ref_clips"]), "created": cfg.get("created", "")})
+    return sorted(out, key=lambda r: r["created"], reverse=True)
+
+
+def touch_stage(stage: str) -> None:
+    """Keep a stage that's being worked on from being purged as abandoned."""
+    try:
+        os.utime(C.CHARACTERS_DIR / stage)
+    except OSError:
+        pass
 
 
 def move_clips(stage: str, keys: list[str]) -> str:

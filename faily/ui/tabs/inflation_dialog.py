@@ -127,8 +127,49 @@ def _ask_resume(host, char_name: str, on_committed: Callable[[], None], preset: 
     ask.open()
 
 
+def _ask_review(host, char_name: str, on_committed: Callable[[], None], preset: dict | None, review: dict) -> None:
+    """Generated clips were handed to the review screen and the page was lost before it finished: offer to
+    pick the review up again (the clips, and every fix already accepted on them, are in the staging folder)."""
+    from faily.modules.importer import discard_stage, touch_stage
+    when = review["created"][:16].replace("T", " ")
+    with host, ui.dialog() as ask, ui.card().classes("bg-[#111] border border-[#2a2a2a] min-w-[440px] gap-3"):
+        ui.label("UNFINISHED REVIEW").classes("text-amber-400 font-mono text-xs tracking-widest")
+        ui.label(f"{review['clips']} generated clip{'s' if review['clips'] != 1 else ''} for {char_name} (from {when}) "
+                 "were being reviewed when the page was lost, and haven't been added yet. Fixes you already accepted "
+                 "on them are kept.").classes("text-[#aaa] font-mono text-[11px] max-w-md")
+
+        def resume_review():
+            ask.close()
+            touch_stage(review["stage"])
+
+            def _committed(result: dict):
+                ui.notify(f"{result['added']} inflated clip{'s' if result['added'] != 1 else ''} added to the reference pool",
+                          type="positive", timeout=4000)
+                on_committed()
+            with host:
+                open_qualify_dialog(review["stage"], staging={
+                    "target": char_name, "is_new": False, "on_commit": _committed, "noun": "clips"})
+
+        def discard():
+            ask.close()
+            discard_stage(review["stage"])
+            open_inflation_dialog(char_name, on_committed, preset)
+
+        def new_run():
+            ask.close()
+            open_inflation_dialog(char_name, on_committed, preset, check_reviews=False)
+
+        with ui.row().classes("w-full justify-end gap-2"):
+            ui.button("Cancel", on_click=ask.close).props("flat dense color=grey")
+            ui.button("DISCARD THEM", on_click=discard).props("flat dense color=negative")
+            ui.button("START A NEW RUN", on_click=new_run).props("flat dense color=grey-5").tooltip(
+                "Keep them for later (they're offered again next time) and start a new inflation")
+            ui.button("RESUME REVIEW", icon="restore", on_click=resume_review).props("color=amber unelevated dense")
+    ask.open()
+
+
 def open_inflation_dialog(char_name: str, on_committed: Callable[[], None], preset: dict | None = None,
-                          resume: "dict | str | None" = None) -> None:
+                          resume: "dict | str | None" = None, check_reviews: bool = True) -> None:
     """Open the Data Inflation wizard for char_name. on_committed() fires
     after Step 4 commits at least one candidate into the reference pool.
     preset (optional, for "generate more like this" on the REFERENCES hub):
@@ -157,6 +198,12 @@ def open_inflation_dialog(char_name: str, on_committed: Callable[[], None], pres
     host = overlay_host() or ui.context.slot.parent
 
     staging_dir = session_dir(char_name)
+    if resume is None and check_reviews:
+        from faily.modules.importer import unfinished_reviews
+        reviews = unfinished_reviews(char_name)
+        if reviews:
+            _ask_review(host, char_name, on_committed, preset, reviews[0])
+            return
     if resume is None:
         saved = load_session(staging_dir)
         if saved:
@@ -768,7 +815,7 @@ def open_inflation_dialog(char_name: str, on_committed: Callable[[], None], pres
                         return
                     qualify_btn.disable(); commit_btn.disable()
                     try:
-                        stage = await ni_run.io_bound(stage_inflated, picked)
+                        stage = await ni_run.io_bound(stage_inflated, picked, "", char_name)
                     except Exception as exc:
                         show_error(exc)
                         qualify_btn.enable(); commit_btn.enable()

@@ -198,7 +198,8 @@ class ClipEditor:
         with exp:
             W = SP.current_weights()
             with ui.row().classes("w-full items-start gap-4 flex-nowrap"):
-                ui.html(PP.rose_svg(f, 116, weights=W), sanitize=False).style("line-height:0")
+                ui.html(PP.rose_svg(f, 116, weights=PP.EQUAL_WEIGHTS), sanitize=False).style("line-height:0").tooltip(
+                    "Every score as an equal slice; the middle number is the overall, weighted by your score lights")
                 with ui.column().classes("flex-grow min-w-0 gap-1"):
                     score_bars(f, r.get("summary") or {}, r.get("target") or {}, W)
             if r.get("issues"):
