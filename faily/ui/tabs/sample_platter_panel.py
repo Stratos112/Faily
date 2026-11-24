@@ -159,7 +159,7 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
                         ui.icon("radio_button_checked" if on else "radio_button_unchecked", size="18px").classes(
                             "text-amber-400" if on else "text-[#555]")
                         ui.label(v["label"]).classes("text-white font-mono text-[12px]")
-                    ui.label(f"{len(cfgs)} configurations × {v['lines']} lines").classes("text-[#bbb] font-mono text-[11px]")
+                    ui.label(f"{len(cfgs)} configurations × {v['lines']} lines + 1 accent line").classes("text-[#bbb] font-mono text-[11px]")
                     ui.label(_fmt_eta(SP.estimate_seconds(cfgs, v["lines"], state))).classes("text-[#888] font-mono text-[10px]")
                     ui.label("A first look — then REFINE the best." if k == "quick" else
                              "More settings and lines; steadier scores.").classes("text-[#777] font-mono text-[10px] leading-snug")
@@ -304,7 +304,11 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
                 "rounded-full transition-[filter] duration-150 group-hover:brightness-125").style(f"line-height:0;{glow}")
             ui.label(label).classes(("text-[#e8e7e2] text-[11px]" if (centre or sel) else "text-[#9a9990] text-[10px]")
                                     + " font-mono mt-1 text-center leading-tight group-hover:text-[#f0efec]")
+        acc = SP.accent_check(c, state) if c.get("accent") else None
         with dab:
+            if acc and acc["flags"]:
+                ui.label("accent").classes("absolute font-mono text-[9px] px-1 rounded bg-[#3a2a00] text-amber-300").style(
+                    f"top:{size - 14}px;left:{max(6, 30 - size / 10):.0f}px;").tooltip(" · ".join(acc["flags"]))
             if rank:
                 ui.label(f"#{rank}").classes(
                     "absolute font-mono text-[10px] font-bold px-1 rounded "
@@ -437,6 +441,12 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
                          "keeps the base voice's version of it.").classes(_DIM + " leading-snug")
                 _bars(base.get("fit") or {}, base.get("summary") or {})
                 _play_buttons(base.get("clips") or [])
+                if base.get("accent"):
+                    from faily.modules import accent as A
+                    ui.label("ACCENT REFERENCE — every configuration's accent markers are compared with these").classes(_LBL + " mt-1")
+                    for k, m in A.MARKERS.items():
+                        v = (base["accent"].get(k) or {}).get("value")
+                        ui.label(f"{m['label']}: {'–' if v is None else f'{v:.0f} Hz'}").classes(_DIM).tooltip(m["what"])
                 return
             if sid and sid.startswith("avg:"):
                 b = sid[4:]
@@ -478,16 +488,53 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
                 ui.button("REFINE AROUND IT", icon="tune", on_click=lambda c=c: _refine(c)).props(
                     "outline color=grey-5").classes("font-mono").tooltip(
                     "Sample the settings just around this configuration (each nudged down and up)")
+            _accent_block(c)
             if state.get("target"):
                 with ui.expansion("WHAT IT WOULD TEACH · HOW TO TRAIN ON IT", value=True).props(
                         "dense header-class='text-[#aaa] font-mono text-[11px] px-0'").classes("w-full"):
                     _render_strategy(c)
+
+    def _accent_block(c: dict):
+        """Five vowel / r markers vs the base voice saying the same sentence (modules/accent.py)."""
+        from faily.modules import accent as A
+        base = state.get("base") or {}
+        rec = ((state.get("target") or {}).get("accent")) or {}
+        acc = SP.accent_check(c, state)
+        with ui.column().classes("w-full gap-1 mt-1"):
+            with ui.row().classes("w-full items-center gap-2"):
+                ui.label("ACCENT").classes(_LBL)
+                if acc is not None:
+                    ui.label(f"{len(acc['flags'])} of {acc['measured']} markers flagged" if acc["flags"] else
+                             f"no drift on {acc['measured']} markers").classes(
+                        ("text-amber-400" if acc["flags"] else "text-[#cfe0cf]") + " font-mono text-[10px]")
+            if acc is None:
+                ui.label("Not measured — platters sampled before the accent check don't have the marker sentence. "
+                         "Sample a new platter.").classes(_DIM + " leading-snug")
+                return
+            base_name = base.get("label") or "base"
+            with ui.grid(columns="96px 52px 52px 56px").classes("gap-x-2 gap-y-0 items-center"):
+                for h in ("MARKER", "CLIPS", base_name.upper()[:7], "RECORD."):
+                    ui.label(h).classes("text-[#555] font-mono text-[9px] tracking-widest")
+                for k, m in A.MARKERS.items():
+                    row = acc["rows"][k]
+                    ui.label(m["label"]).classes(("text-amber-300" if row["flag"] else "text-[#aaa]")
+                                                 + " font-mono text-[10px]").tooltip(m["what"])
+                    for v in (row["value"], row["ref"], (rec.get(k) or {}).get("value")):
+                        ui.label("–" if v is None else f"{v:.0f}").classes("text-[#f0efec] font-mono text-[10px]")
+            for f in acc["flags"]:
+                ui.label("⚠ " + f).classes("text-amber-300 font-mono text-[10px] leading-snug")
+            ui.label(f"Hz, measured on the accent sentence (“{A.MARKER_LINE}”) against {base_name} saying it — a "
+                     "General American reference. The recordings' column is casual speech, where “I”, “for”, “her” "
+                     "are naturally reduced, so it's shown but not compared. A rough check of five markers, not an "
+                     "accent classifier.").classes("text-[#555] font-mono text-[9px] leading-snug")
 
     def _render_strategy(c: dict):
         t, base = state.get("target") or {}, state.get("base")
         rec = state.get("recordings") or {"clear": True, "enough": True}
         base_label = (base or {}).get("label") or "the base voice"
         inh = SP.inherits(c.get("summary") or {}, c.get("fit") or {}, t)
+        acc = SP.accent_check(c, state)
+        inh = [{"severity": "strong", "text": f"Pick up an accent: {f}."} for f in (acc or {}).get("flags", [])] + inh
         ui.label("A MODEL TRAINED MOSTLY ON THESE CLIPS WOULD…").classes(_LBL)
         if not inh:
             ui.label("…sound like the recordings on every measure here — nothing stands out.").classes(
@@ -538,7 +585,8 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
             _selected[0] = _best_id()
         lines = state.get("lines") or []
         lines_lbl.set_text("Lines every configuration speaks — " + " · ".join(
-            f"{i + 1}: “{l['text']}”" for i, l in enumerate(lines)) if lines else "")
+            f"{i + 1}{' (accent check)' if l.get('marker') else ''}: “{l['text']}”" for i, l in enumerate(lines))
+            if lines else "")
         finish_box.clear()
         if state and char_name not in _RUNS and any(c.get("status") == "pending" for c in state.get("configs", [])):
             with finish_box:

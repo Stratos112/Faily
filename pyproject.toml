@@ -20,6 +20,7 @@ dependencies = [
     "scipy>=1.11.0",
     "noisereduce>=3.0.0",
     "num2words>=0.5.12",
+    "praat-parselmouth>=0.4.7",   # formants for the accent markers (modules/accent.py)
 ]
 
 [tool.setuptools.packages.find]

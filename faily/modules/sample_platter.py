@@ -346,6 +346,11 @@ def target_metrics(char_name: str, use_cache: bool = True) -> dict:
     if len(measures) >= 6:
         out["match_ceiling"] = VM.voice_match(VM.summarize(measures[0::2])["ltas"], VM.summarize(measures[1::2])["ltas"])
     out["n_clips"] = len(clips)
+    try:
+        from faily.modules import accent
+        out["accent"] = accent.baseline(pairs)
+    except Exception:                          # noqa: BLE001  (the accent check is extra, never a blocker)
+        out["accent"] = None
     out["signature"] = sig
     try:
         cache.parent.mkdir(parents=True, exist_ok=True)
@@ -401,6 +406,9 @@ def _state_path(char_name: str) -> Path:
 
 
 def new_state(char_name: str, size: str, configs: list[dict], lines: list[dict]) -> dict:
+    """A fresh platter. The accent marker sentence (accent.MARKER_LINE) is always added as the last line."""
+    from faily.modules.accent import MARKER_LINE
+    lines = [l for l in lines if not l.get("marker")] + [{"category": "accent", "text": MARKER_LINE, "marker": True}]
     return {"version": VERSION, "char": char_name, "size": size, "lines": lines, "configs": configs,
             "created": datetime.now().isoformat(timespec="seconds"), "target": {}}
 
@@ -449,7 +457,7 @@ def estimate_seconds(configs: list[dict], n_lines: int, state: dict | None = Non
     total, backends = 0.0, set()
     for c in configs:
         per = float(np.median(seen[c["backend"]])) if c["backend"] in seen else guess.get(c["backend"], 8.0)
-        total += n_lines * (per + 1.5)          # + measuring
+        total += (n_lines + 1) * (per + 1.5)    # + the accent line; + measuring
         backends.add(c["backend"])
     return total + 25.0 * len(backends)
 
@@ -511,7 +519,7 @@ async def run(
                 cdir = root / re.sub(r"[^\w.~-]", "_", cfg["id"])
                 shutil.rmtree(cdir, ignore_errors=True)
                 cdir.mkdir(parents=True)
-                gen_times, measures, ok = [], [], 0
+                gen_times, measures, accents, ok = [], [], [], 0
                 for i, line in enumerate(lines):
                     if cancel_flag[0]:
                         break
@@ -529,6 +537,9 @@ async def run(
                         m = await asyncio.to_thread(measure_clip, dest, line["text"])
                         measures.append(m)
                         clip["issues"] = clip_flags(m)
+                        acc = await asyncio.to_thread(_accent_markers, dest, line["text"])
+                        if acc is not None:
+                            accents.append(acc)
                         clip.update({k: m.get(k) for k in ("cer", "sib", "pitch", "pitch_range", "creak", "dur", "words")})
                         if not clip["issues"]:
                             ok += 1
@@ -545,6 +556,7 @@ async def run(
                 summ = summarize(measures)
                 cfg["fit"] = fit(summ, state["target"], ok, len(lines))
                 cfg["summary"] = summ               # keeps its spectrum (ltas), so a changed target can re-fit it
+                cfg["accent"] = _accent_summary(accents)
                 cfg["gen_seconds_per_clip"] = round(float(np.median(gen_times)), 1) if gen_times else None
                 cfg["status"] = "done" if measures else "error"
                 if not measures:
@@ -593,6 +605,8 @@ async def run_base(char_name: str, state: dict) -> dict | None:
             clip["error"] = str(exc)[-300:]
         row["clips"].append(clip)
     row["summary"] = summarize(measures)
+    row["accent"] = _accent_summary([a for c, l in zip(row["clips"], state["lines"]) if c.get("path")
+                                     for a in [_accent_markers(bdir / f"line{c['line'] + 1}.wav", l["text"])] if a is not None])
     row["fit"] = fit(row["summary"], state.get("target") or {}, sum(1 for c in row["clips"] if c.get("path") and not c.get("issues")),
                      len(row["clips"]))
     row["status"] = "done" if measures else "error"
@@ -865,3 +879,31 @@ def cluster(state: dict, backend: str) -> tuple[dict | None, list[dict]]:
     f = focus_of(state, backend)
     centre = next((c for c in state.get("configs", []) if c["id"] == f), None)
     return centre, [c for c in children_of(state, backend, f) if is_visible(state, c["id"])]
+
+
+
+# ── accent markers (modules/accent.py) ───────────────────────────────────────
+
+def _accent_markers(path: Path, text: str) -> dict | None:
+    try:
+        from faily.modules import accent
+        return accent.measure_clip(path, text)
+    except Exception:                          # noqa: BLE001  (extra information, never a blocker)
+        return None
+
+
+def _accent_summary(per_clip: list[dict]) -> dict | None:
+    if not per_clip:
+        return None
+    from faily.modules import accent
+    return accent.summarize(per_clip)
+
+
+def accent_check(cfg: dict, state: dict) -> dict | None:
+    """The configuration's accent flags vs the base voice speaking the same marker sentence (None when
+    either side wasn't measured — e.g. a platter sampled before the accent check existed)."""
+    base = state.get("base") or {}
+    if not cfg.get("accent") or not base.get("accent"):
+        return None
+    from faily.modules import accent
+    return accent.compare(cfg["accent"], base["accent"], base.get("label") or "the base voice")

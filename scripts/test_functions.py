@@ -3080,6 +3080,64 @@ class TestQualifyEditorUi(Sandboxed):
         self.assertEqual(len(ed.ctl["slices"].slices), 2)
 
 
+class TestAccent(unittest.TestCase):
+    """modules/accent.py: five vowel / r markers vs a General American reference."""
+
+    def setUp(self):
+        from faily.modules import accent as A
+        self.A = A
+
+    def test_the_marker_sentence_has_every_marker(self):
+        words = set(self.A._words(self.A.MARKER_LINE))
+        for k, m in self.A.MARKERS.items():
+            self.assertTrue(words & m["words"], k)
+        self.assertTrue(words & self.A.MARKERS["pinpen"]["kit"])
+
+    def ref(self, **over):
+        base = {"price": 600.0, "face": 500.0, "r": 750.0, "pinpen": 250.0, "mouth": 1600.0}
+        base.update(over)
+        return {k: {"value": v, "n": 3} for k, v in base.items()}
+
+    def test_flags_fire_only_past_their_thresholds(self):
+        same = self.A.compare(self.ref(), self.ref(), "Amy")
+        self.assertEqual((same["flags"], same["measured"]), ([], 5))
+        cases = {"price": {"price": 100.0}, "face": {"face": 620.0}, "r": {"r": 200.0},
+                 "pinpen": {"pinpen": 20.0}, "mouth": {"mouth": 1900.0}}
+        for k, over in cases.items():
+            got = self.A.compare(self.ref(**over), self.ref(), "Amy")
+            self.assertEqual([m for m, r in got["rows"].items() if r["flag"]], [k], k)
+            self.assertIn("Amy", got["flags"][0])
+        mild = self.A.compare(self.ref(price=450.0, face=560.0, r=600.0, pinpen=150.0, mouth=1750.0), self.ref())
+        self.assertEqual(mild["flags"], [])                                # inside the normal spread of two voices
+        self.assertEqual(self.A.compare(None, self.ref())["measured"], 0)
+
+    def test_pin_pen_is_the_gap_between_the_two_vowel_groups(self):
+        got = self.A.summarize([{"pinpen": [700.0, 720.0], "kit": [500.0], "price": [], "face": [], "r": [], "mouth": []}])
+        self.assertEqual(got["pinpen"]["value"], 210.0)
+        self.assertIsNone(self.A.summarize([{"pinpen": [700.0], "kit": []}])["pinpen"]["value"])
+
+    def test_praat_recovers_the_formants_of_a_synthetic_vowel(self):
+        from scipy.signal import lfilter
+        sr, f0 = 22050, 220.0
+        src = np.zeros(int(0.6 * sr)); src[:: int(sr / f0)] = 1.0
+        x = src
+        for fc, bw in ((700, 80), (1200, 90), (2600, 120), (3600, 150), (4500, 200)):   # an "ah"-ish vowel, F1-F5
+            r = np.exp(-np.pi * bw / sr); th = 2 * np.pi * fc / sr
+            x = lfilter([1 - r], [1, -2 * r * np.cos(th), r * r], x)
+        t, F = self.A.formant_track(x / np.abs(x).max() * 0.5, sr)
+        F = F[np.all(np.isfinite(F), axis=1)]
+        self.assertGreater(len(F), 20)
+        for got, want in zip(np.median(F, axis=0), (700, 1200, 2600)):
+            self.assertLess(abs(got - want) / want, 0.15, (got, want))
+
+    def test_every_new_platter_gets_the_accent_line_once(self):
+        from faily.modules import sample_platter as SP
+        st = SP.new_state("x", "quick", [], [{"category": "conversation", "text": "Hello there."}])
+        self.assertEqual([l["text"] for l in st["lines"]][-1], self.A.MARKER_LINE)
+        again = SP.new_state("x", "quick", [], st["lines"])
+        self.assertEqual(sum(1 for l in again["lines"] if l.get("marker")), 1)
+
+
 class TestHubUi(Sandboxed):
     """Renders the real tab server-side and presses its buttons (no browser: JS-only parts such as the
     table's selection toolbar are not exercised)."""
@@ -3384,7 +3442,12 @@ class TestHubUi(Sandboxed):
         st["target"] = {"pitch": 272.0, "pitch_range": 5.4, "wps": 2.1, "sib": -8.6, "creak": 0.0, "cer": 31.0, "n_clips": 5}
         st["recordings"] = {"clear": False, "enough": False, "cer": 31.0, "minutes": 1.0}
         st["base"] = {"key": "amy", "label": "Amy", "status": "done", "clips": [], "summary": {},
-                      "fit": {"clarity": 47.0, "melody": 99.0, "pace": 51.0, "creak": 100.0}}
+                      "fit": {"clarity": 47.0, "melody": 99.0, "pace": 51.0, "creak": 100.0},
+                      "accent": {k: {"value": v, "n": 3} for k, v in
+                                 {"price": 600.0, "face": 500.0, "r": 750.0, "pinpen": 250.0, "mouth": 1600.0}.items()}}
+        cfg["accent"] = {k: {"value": v, "n": 3} for k, v in
+                         {"price": 610.0, "face": 520.0, "r": 700.0, "pinpen": 20.0, "mouth": 1650.0}.items()}
+        st["configs"][0]["accent"] = cfg["accent"]
         SP.save_state("alice", st)
         html, client = self.render_wizard("alice")
         texts = " ".join(e.text for e in client.elements.values() if isinstance(getattr(e, "text", None), str))
@@ -3392,7 +3455,8 @@ class TestHubUi(Sandboxed):
                      "1 · WHAT TO SAMPLE", "2 · HOW THOROUGH", "QUICK", "BROAD", "How to read a node",
                      "A MODEL TRAINED MOSTLY ON THESE CLIPS WOULD…", "WHO SHOULD TEACH EACH PART OF THE MODEL",
                      "SUGGESTED TRAINING", "Stage 1 — fresh from Amy", "Stage 2 — blend in the recordings (timbre only)",
-                     "lock to Amy", "Flatter melody", "SKIP — CHOOSE BY HAND"):
+                     "lock to Amy", "Flatter melody", "SKIP — CHOOSE BY HAND",
+                     "ACCENT", "1 of 5 markers flagged", "PIN–PEN", "Pick up an accent", "accent"):
             self.assertIn(want, texts)
         # the palette: one dab per setup + the base voice; clicking a dab shows it in the detail panel
         from nicegui import ui
@@ -4376,11 +4440,13 @@ class TestSamplePlatter(Sandboxed):
 
     def test_run_scores_every_setup_on_the_same_lines(self):
         out, calls = self._fake_run()
-        self.assertEqual(len(calls), 4)
-        self.assertEqual({c[3] for c in calls[:2]}, {c[3] for c in calls[2:]})     # same lines for each setup
+        self.assertEqual(len(calls), 6)                                             # 2 lines + the accent line, x 2
+        self.assertEqual({c[3] for c in calls[:3]}, {c[3] for c in calls[3:]})     # same lines for each setup
+        from faily.modules.accent import MARKER_LINE
+        self.assertIn(MARKER_LINE, {c[3] for c in calls})
         for c in out["configs"]:
             self.assertEqual(c["status"], "done")
-            self.assertEqual([x["path"].rsplit("/", 1)[-1] for x in c["clips"]], ["line1.wav", "line2.wav"])
+            self.assertEqual([x["path"].rsplit("/", 1)[-1] for x in c["clips"]], ["line1.wav", "line2.wav", "line3.wav"])
             self.assertTrue((P.CHARACTERS_DIR / "alice" / c["clips"][0]["path"]).exists())
             self.assertIsNotNone(c["fit"]["overall"])
         self.assertEqual(self.SP.load_state("alice")["configs"][1]["status"], "done")
