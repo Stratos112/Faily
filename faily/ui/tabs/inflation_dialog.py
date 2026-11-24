@@ -341,7 +341,7 @@ def open_inflation_dialog(char_name: str, on_committed: Callable[[], None], pres
                 with ui.row().classes("w-full items-center gap-2 px-3 py-2 rounded border border-[#2a2410] bg-[#110e05]"):
                     ui.label(
                         "Not sure which backend or settings? The sample platter (first step) compares a spread "
-                        "of setups against this character's recordings and suggests how to train on them."
+                        "of configurations against this character's recordings and suggests how to train on them."
                     ).classes("text-[#888] font-mono text-[10px] leading-snug flex-grow")
                     ui.button("← SAMPLE PLATTER", icon="restaurant",
                               on_click=lambda: stepper.set_value("Sample Platter")).props(

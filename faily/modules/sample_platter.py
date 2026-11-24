@@ -68,7 +68,7 @@ FIT_WEIGHTS = {
     "sibilance": 0.10, "pitch": 0.08, "pace": 0.08, "creak": 0.04, "reliability": 0.05,
 }
 FIT_LABELS = {
-    "clarity": "CLARITY", "match": "VOICE", "melody": "MELODY", "sibilance": "S-SOUNDS",
+    "clarity": "CLARITY", "match": "VOICE", "melody": "MELODY", "sibilance": "SIBILANCE",
     "pitch": "PITCH", "pace": "PACE", "creak": "SMOOTH", "reliability": "RELIABLE",
 }
 FIT_HELP = {
@@ -78,8 +78,8 @@ FIT_HELP = {
     "match": "Voice match: long-term spectrum vs. the recordings, relative to how well the "
              "recordings match themselves.",
     "melody": "Pitch range vs. the recordings: flat clips train a flat, read-aloud voice.",
-    "sibilance": "How loud the s / sh sounds sit under the vowels, vs. the recordings. Too loud "
-                 "trains harsh, hissy s sounds.",
+    "sibilance": "Sibilance: how loud the s / sh sounds sit under the vowels, vs. the recordings. Too "
+                 "loud trains harsh, hissy s sounds.",
     "pitch": "Median pitch vs. the recordings.",
     "pace": "Words per second vs. the recordings (theirs include pauses inside a clip, so expect "
             "generated lines to run a little faster).",
@@ -633,7 +633,7 @@ def inherits(summary: dict, fit_parts: dict, target: dict) -> list[dict]:
     if s.get("sib") is not None and t.get("sib") is not None:
         d = s["sib"] - t["sib"]
         add("timbre", f.get("sibilance"),
-            f"s / sh sounds {abs(d):.0f} dB {'louder' if d > 0 else 'softer'} than in the recordings — the model "
+            f"Sibilance (s / sh sounds) {abs(d):.0f} dB {'louder' if d > 0 else 'softer'} than in the recordings — the model "
             f"would have {'sharp, hissy' if d > 0 else 'dull, soft'} s sounds.")
     if s.get("creak") is not None and t.get("creak") is not None:
         add("timbre", f.get("creak"),
@@ -732,7 +732,7 @@ def recipe(cfg: dict, base: dict | None, rec: dict, base_label: str = "the base 
     locked = [a for a, v in match1.items() if v == "base"]
     steps = [{
         "title": f"Stage 1 — fresh from {base_label}",
-        "data": "the inflated clips made with this setup" + (" + the recordings" if rec["clear"] and rec["enough"] else ""),
+        "data": "the inflated clips made with this configuration" + (" + the recordings" if rec["clear"] and rec["enough"] else ""),
         "match": match1, "lr": 1e-4, "epochs": 25,
         "why": ("Unlock " + ", ".join(unlocked) + " (best taught by "
                 + ", ".join(f"{a}: {t[a]['best']}" for a in unlocked) + ")"
@@ -750,7 +750,7 @@ def recipe(cfg: dict, base: dict | None, rec: dict, base_label: str = "the base 
                     "more like her than stage 1)."),
         })
     warnings = [f"No good teacher for {a} here (best {t[a][t[a]['best']]:.0f}/100) — the model will carry these "
-                f"clips' {a} flaws; another setup may do better." for a in ASPECT_PARTS
+                f"clips' {a} flaws; another configuration may do better." for a in ASPECT_PARTS
                 if t[a]["weak"] and t[a]["best"] in ("setup", "base")]
     if warnings:
         steps[0]["warnings"] = warnings

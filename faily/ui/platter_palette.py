@@ -1,4 +1,6 @@
-"""Drawing for the sample platter: the per-setup score glyph and the painter's-palette layout.
+"""Drawing for the sample platter: the per-configuration score glyph and the graph layout
+(Obsidian-graph style: round nodes joined by thin edges on a plain dark canvas, positions
+settled by a small force layout).
 
 The glyph is a weighted radial chart: every score part (sample_platter.FIT_WEIGHTS) owns a
 slice whose ANGLE is its weight in the overall fit, and the slice is filled out from the
@@ -100,32 +102,16 @@ def ring_positions(n: int, *, rx: float = 37.0, ry: float = 35.0) -> list[tuple[
     return out
 
 
-def palette_svg() -> str:
-    """The palette board: a rounded, slightly kidney-shaped board with a thumb hole."""
-    t = math.radians(THUMB_ANGLE - 90)
-    hx, hy = 50 + 33 * math.cos(t), 50 + 31 * math.sin(t)
-    return (
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" preserveAspectRatio="none" '
-        'style="position:absolute;inset:0;width:100%;height:100%;">'
-        '<defs><radialGradient id="pboard" cx="45%" cy="40%" r="70%">'
-        '<stop offset="0%" stop-color="#1d1913"/><stop offset="100%" stop-color="#14110d"/></radialGradient></defs>'
-        '<path d="M50,2 C78,2 98,20 98,48 C98,74 82,98 54,98 C40,98 34,90 26,90 C14,90 2,78 2,58 '
-        'C2,40 8,30 16,22 C26,10 36,2 50,2 Z" fill="url(#pboard)" stroke="#2c251b" stroke-width="0.6"/>'
-        f'<ellipse cx="{hx:.1f}" cy="{hy:.1f}" rx="6.5" ry="6" fill="{SURFACE}" stroke="#2c251b" stroke-width="0.6"/>'
-        '</svg>'
-    )
-
-
 # ── clusters: one per backend ────────────────────────────────────────────────
 ASPECT = 1.2                       # the palette box is 1.2 x as wide as it is tall
 
-# (cluster centres..., base voice) in % of the palette box, by how many backends are shown;
-# kept clear of the thumb hole (lower left)
+# (cluster centres..., base voice) in % of the graph box, by how many backends are shown;
+# the base voice sits between them, joined to each
 _LAYOUTS = {
     0: ([], (50.0, 50.0)),
-    1: ([(54.0, 46.0)], (22.0, 30.0)),
-    2: ([(30.0, 38.0), (70.0, 42.0)], (55.0, 80.0)),
-    3: ([(27.0, 30.0), (73.0, 30.0), (71.0, 73.0)], (47.0, 58.0)),
+    1: ([(58.0, 48.0)], (18.0, 48.0)),
+    2: ([(28.0, 45.0), (72.0, 45.0)], (50.0, 82.0)),
+    3: ([(28.0, 30.0), (72.0, 30.0), (50.0, 76.0)], (50.0, 50.0)),
 }
 
 
@@ -153,3 +139,75 @@ def ring_radius(k: int, n: int) -> float:
     """How far children sit from their centre: roomier with fewer clusters, wider with more children."""
     base = {1: 21.0, 2: 15.0, 3: 13.0}.get(k, 11.0)
     return base + max(0, n - 5) * 1.2
+
+
+# ── the graph: force layout + edges ──────────────────────────────────────────
+BOX_W, BOX_H = 840.0, 700.0        # nominal pixel size of the graph box (its aspect is ASPECT) for layout maths
+LABEL_ROOM = 22.0                  # px under a node kept clear for its label
+
+
+def relax(nodes: list[dict], iters: int = 220, margin: float = 6.0) -> None:
+    """Settle node positions in place. nodes: {"x", "y" (% of the box), "r" (px radius incl. label room),
+    "pinned": bool}; unpinned nodes are pulled back toward where they started ("anchor") and pushed
+    apart from every node they overlap — deterministic, so the graph doesn't jump between redraws."""
+    px = lambda n: (n["x"] / 100 * BOX_W, n["y"] / 100 * BOX_H)
+    pos = [list(px(n)) for n in nodes]
+    anchor = [tuple(p) for p in pos]
+    m = margin / 100
+
+    def separate() -> float:
+        moved = 0.0
+        for i, a in enumerate(nodes):
+            for j in range(i + 1, len(nodes)):
+                b = nodes[j]
+                if a.get("pinned") and b.get("pinned"):
+                    continue
+                dx, dy = pos[j][0] - pos[i][0], pos[j][1] - pos[i][1]
+                d = math.hypot(dx, dy)
+                need = a["r"] + b["r"] + 8
+                if d >= need:
+                    continue
+                if d < 0.01:                       # exactly on top of each other: split along a fixed slant
+                    dx, dy, d = math.cos(0.7 + j), math.sin(0.7 + j), 1.0
+                ux, uy = dx / d, dy / d
+                gap = need - d
+                wa = 0.0 if a.get("pinned") else (1.0 if b.get("pinned") else 0.5)
+                wb = 0.0 if b.get("pinned") else (1.0 if a.get("pinned") else 0.5)
+                pos[i][0] -= ux * gap * wa; pos[i][1] -= uy * gap * wa
+                pos[j][0] += ux * gap * wb; pos[j][1] += uy * gap * wb
+                moved += gap
+        for i, n in enumerate(nodes):
+            if not n.get("pinned"):
+                pos[i][0] = min(max(pos[i][0], n["r"] + m * BOX_W), BOX_W - n["r"] - m * BOX_W)
+                pos[i][1] = min(max(pos[i][1], n["r"] + m * BOX_H), BOX_H - n["r"] - m * BOX_H)
+        return moved
+
+    for _ in range(iters):
+        for i, n in enumerate(nodes):                # gentle pull home, then push overlaps apart
+            if not n.get("pinned"):
+                pos[i][0] += (anchor[i][0] - pos[i][0]) * 0.04
+                pos[i][1] += (anchor[i][1] - pos[i][1]) * 0.04
+        if separate() < 0.05:
+            break
+    for _ in range(60):                              # finish with overlaps only, so none survive the pull
+        if separate() < 0.05:
+            break
+    for n, (x, y) in zip(nodes, pos):
+        n["x"], n["y"] = x / BOX_W * 100, y / BOX_H * 100
+
+
+def edges_svg(edges: list[tuple[tuple[float, float], tuple[float, float], str]]) -> str:
+    """Lines between node centres (in % of the box). Kinds: "lit" (touches the selected node),
+    "child" (a backend / configuration to its children), "base" (the base voice to each backend, dashed)."""
+    style = {
+        "lit": 'stroke="#c9c8c0" stroke-opacity="0.85" stroke-width="1.6"',
+        "child": 'stroke="#6b6a64" stroke-opacity="0.55" stroke-width="1.1"',
+        "base": 'stroke="#55546e" stroke-opacity="0.5" stroke-width="1" stroke-dasharray="4 4"',
+    }
+    lines = "".join(
+        f'<line x1="{a[0]:.2f}" y1="{a[1]:.2f}" x2="{b[0]:.2f}" y2="{b[1]:.2f}" {style[k]} '
+        'vector-effect="non-scaling-stroke" stroke-linecap="round"/>'
+        for a, b, k in sorted(edges, key=lambda e: e[2] == "lit")          # lit edges on top
+    )
+    return ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" preserveAspectRatio="none" '
+            f'style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none;">{lines}</svg>')

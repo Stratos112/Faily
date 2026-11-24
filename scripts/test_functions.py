@@ -3389,7 +3389,7 @@ class TestHubUi(Sandboxed):
         html, client = self.render_wizard("alice")
         texts = " ".join(e.text for e in client.elements.values() if isinstance(getattr(e, "text", None), str))
         for want in ("USE THESE SETTINGS", "REFINE AROUND IT", "BASE · Amy", "THE TARGET — the real recordings (5 clips · 1.0 min)",
-                     "1 · WHAT TO SAMPLE", "2 · HOW THOROUGH", "QUICK", "BROAD", "How to read a dab",
+                     "1 · WHAT TO SAMPLE", "2 · HOW THOROUGH", "QUICK", "BROAD", "How to read a node",
                      "A MODEL TRAINED MOSTLY ON THESE CLIPS WOULD…", "WHO SHOULD TEACH EACH PART OF THE MODEL",
                      "SUGGESTED TRAINING", "Stage 1 — fresh from Amy", "Stage 2 — blend in the recordings (timbre only)",
                      "lock to Amy", "Flatter melody", "SKIP — CHOOSE BY HAND"):
@@ -3401,7 +3401,7 @@ class TestHubUi(Sandboxed):
                 and "absolute" in e.classes]
         self.assertEqual(len(dabs), 3)                           # the setup, its backend's average bowl, the base voice
         self.assertIn("Chatterbox · average of 1", texts)
-        self.assertIn("SETUPS", texts)                             # the nested list on the left
+        self.assertIn("CONFIGURATIONS", texts)                     # the nested list on the left
         # unticking the setup in the list takes its bowl off the palette (the average bowl stays)
         boxes = [e for e in client.elements.values() if isinstance(e, ui.checkbox) and e.props.get("size") == "xs"]
         self.assertEqual(len(boxes), 2)                            # the backend + its one setup
@@ -4247,6 +4247,29 @@ class TestSamplePlatter(Sandboxed):
         two = PP.ring_around(50, 50, 2, 10)
         self.assertAlmostEqual(two[0][1], two[1][1])                      # two children sit side by side
         self.assertEqual(len(PP.ring_around(50, 50, 5, 10)), 5)
+
+    def test_graph_layout_separates_nodes_and_keeps_pinned_ones(self):
+        import math
+        from faily.ui import platter_palette as PP
+        def nodes():
+            out = [{"id": "c", "x": 50.0, "y": 50.0, "r": 60.0, "pinned": True}]
+            out += [{"id": f"k{i}", "x": 50.0 + i * 0.5, "y": 50.0, "r": 45.0} for i in range(5)]   # all piled up
+            return out
+        a = nodes()
+        PP.relax(a)
+        self.assertEqual((a[0]["x"], a[0]["y"]), (50.0, 50.0))                       # pinned stays put
+        px = [(n["x"] / 100 * PP.BOX_W, n["y"] / 100 * PP.BOX_H, n["r"]) for n in a]
+        for i in range(len(px)):
+            for j in range(i + 1, len(px)):
+                d = math.hypot(px[i][0] - px[j][0], px[i][1] - px[j][1])
+                self.assertGreater(d, (px[i][2] + px[j][2]) * 0.9, (a[i]["id"], a[j]["id"]))
+            self.assertTrue(0 <= a[i]["x"] <= 100 and 0 <= a[i]["y"] <= 100)
+        b = nodes()
+        PP.relax(b)
+        self.assertEqual([(n["x"], n["y"]) for n in a], [(n["x"], n["y"]) for n in b])   # deterministic
+        svg = PP.edges_svg([((10, 10), (20, 20), "lit"), ((10, 10), (30, 30), "child"), ((10, 10), (40, 40), "base")])
+        self.assertEqual(svg.count("<line"), 3)
+        self.assertLess(svg.index('x2="30.00"'), svg.index('x2="20.00"'))           # the lit edge is drawn on top
 
     def test_state_roundtrip_and_ranking(self):
         make_char("alice", refs=1)
