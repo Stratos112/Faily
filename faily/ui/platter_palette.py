@@ -4,9 +4,10 @@ settled by a small force layout).
 
 The glyph is a weighted radial chart: every score part (sample_platter.FIT_WEIGHTS) owns a
 slice whose ANGLE is its weight in the overall fit, and the slice is filled out from the
-centre so that its filled AREA is proportional to its 0-100 score. So the filled share of
-the ring is exactly the overall fit, and a missing bite shows which part costs the most.
-It is an overview mark — exact values are read from the bar list beside the palette.
+centre on a contrast-stretched scale (CONTRAST: reach = score^2), so weak parts shrink toward
+the middle and strong ones stay near the edge — differences between configurations jump out.
+The number in the middle is the true overall; exact values are read from the bar list beside
+the graph.
 
 Colours: the eight part colours are the dataviz reference categorical palette, dark steps,
 in its fixed slot order (validated on the dialog's #0f0f0f surface: every check passes;
@@ -41,10 +42,15 @@ def _wedge(cx: float, cy: float, r0: float, r1: float, a0: float, a1: float) -> 
             f"L{x2:.2f},{y2:.2f} A{r0:.2f},{r0:.2f} 0 {large} 0 {x3:.2f},{y3:.2f} Z")
 
 
+CONTRAST = 2.0                     # how far a slice reaches = (score / 100) ** CONTRAST of the ring's depth
+
+
 def fill_radius(score: float, r0: float, r1: float) -> float:
-    """Radius whose annulus r0..r has `score`% of the area of r0..r1."""
+    """Where a slice's fill ends between the inner radius r0 and the outer r1. Stretched for contrast:
+    50 reaches a quarter of the way out, 90 four fifths, 100 the edge (an area-true fill made a 60
+    look ~70% full, so configurations looked alike)."""
     s = max(0.0, min(100.0, score)) / 100
-    return math.sqrt(r0 * r0 + (r1 * r1 - r0 * r0) * s)
+    return r0 + (r1 - r0) * s ** CONTRAST
 
 
 def rose_svg(fit: dict, size: int = 96, *, pending: str | None = None, dashed: bool = False) -> str:

@@ -4248,6 +4248,16 @@ class TestSamplePlatter(Sandboxed):
         self.assertAlmostEqual(two[0][1], two[1][1])                      # two children sit side by side
         self.assertEqual(len(PP.ring_around(50, 50, 5, 10)), 5)
 
+    def test_glyph_fill_is_stretched_for_contrast(self):
+        from faily.ui import platter_palette as PP
+        reach = lambda v: (PP.fill_radius(v, 20, 100) - 20) / 80
+        self.assertEqual((reach(0), reach(100)), (0.0, 1.0))
+        self.assertAlmostEqual(reach(50), 0.25)
+        self.assertAlmostEqual(reach(90), 0.81)
+        self.assertLess(reach(30), 0.1)                                   # weak scores sit near the middle
+        self.assertGreater(reach(90) - reach(60), 0.3 * 1.4)             # gaps up high are wider than the scores' gap
+        self.assertEqual(reach(150), 1.0)                                  # clamped
+
     def test_graph_layout_separates_nodes_and_keeps_pinned_ones(self):
         import math
         from faily.ui import platter_palette as PP

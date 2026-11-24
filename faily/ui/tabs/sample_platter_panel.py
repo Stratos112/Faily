@@ -8,7 +8,7 @@ scores each against the character's real recordings. Layout:
   * middle: an Obsidian-style graph — per backend a centre node (its average, or the configuration REFINE
     centred it on) joined to its child configurations, the base voice joined to every backend; each node
     is the weighted radial score glyph (ui/platter_palette.py: slice angle = how much a part counts,
-    fill = its score, filled share = the overall fit);
+    fill = its score, stretched for contrast);
   * right: the selected node's exact score bars, clips, USE THESE SETTINGS / REFINE AROUND IT and strategy.
 A run keeps going if the wizard is minimized or closed; the last platter is saved and shows again.
 """
@@ -357,8 +357,9 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
                         ui.element("div").style(f"width:12px;height:12px;border-radius:3px;background:{PP.PART_COLORS[k]};")
                         ui.label(f"{SP.FIT_LABELS[k].lower()} {round(w * 100)}%").classes("text-[#bbb] font-mono text-[10px]")
             ui.label("How to read a node: each slice is one score; its width is how much that score counts toward the "
-                     "overall, and how far it's filled is the score (0-100). The filled share of the ring is the overall "
-                     "fit, shown in the middle. Click a node for the exact numbers.").classes(
+                     "overall, and how far it reaches out is the score — stretched so weak scores sit close to the middle and strong "
+                     "ones near the edge (50 reaches a quarter of the way, 90 four fifths). The middle number is the overall "
+                     "fit. Click a node for the exact numbers.").classes(
                 "text-[#777] font-mono text-[10px] leading-snug text-center")
 
     # ── the detail panel ─────────────────────────────────────────────────────
