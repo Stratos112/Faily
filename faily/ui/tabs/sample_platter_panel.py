@@ -662,6 +662,15 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
                 return
             base_name = base.get("label") or "base"
             ds = SP.config_accent(c, state) or {}
+            if ds.get("id"):
+                from faily.modules import accent_id as AI
+                i = ds["id"]
+                ui.label(f"ACCENT ID {i['score']:.0f}: " + ", ".join(f"{k} {v * 100:.0f}%" for k, v in AI.top(i["mean"], 3))
+                         + f" — the clips disagree by {i['spread'] * 100:.0f}%").classes(
+                    ("text-amber-300" if i["score"] < 70 else "text-[#cfe0cf]") + " font-mono text-[10px] leading-snug").tooltip(
+                    "A pretrained accent classifier (16 English accents) run on every clip. Score = each clip's distance "
+                    "from how it hears the recordings, so takes that land on different accents score low. It has no "
+                    "Southern / Appalachian class; those show up as us / england / australia.")
             if ds.get("groups"):
                 from faily.modules import accent_space as AS
                 with ui.row().classes("w-full gap-x-3 gap-y-0 items-center"):

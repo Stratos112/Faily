@@ -71,6 +71,7 @@ FIT_WEIGHTS = {
     "sibilance": 0.10, "pitch": 0.10, "pace": 0.05, "creak": 0.05, "accent": 0.15,
 }
 DEFAULT_WEIGHTS = dict(FIT_WEIGHTS)
+ACCENT_SPACE_WEIGHT = 0.3          # the vowel profile's share of ACCENT; the accent classifier gets the rest (it is the one that tells accents apart)
 RANK_MIN_SPREAD = 3.0              # a part whose scores differ by less than this across the platter doesn't rank
 
 
@@ -400,6 +401,9 @@ def target_metrics(char_name: str, use_cache: bool = True) -> dict:
         try:
             hit = json.loads(cache.read_text())
             if hit.get("signature") == sig:
+                if hit.get("accent_id") is None:               # cached before the accent classifier existed
+                    hit["accent_id"] = _id_baseline([Path(c["audio"]) for c in clips])
+                    cache.write_text(json.dumps(hit))
                 if hit.get("space") is None:                   # cached before the accent profile existed
                     hit["space"] = _space_baseline([(Path(c["audio"]), c.get("transcript", "")) for c in clips])
                     cache.write_text(json.dumps(hit))
@@ -429,6 +433,7 @@ def target_metrics(char_name: str, use_cache: bool = True) -> dict:
     except Exception:                          # noqa: BLE001  (the accent check is extra, never a blocker)
         out["accent"] = None
     out["space"] = _space_baseline(pairs)
+    out["accent_id"] = _id_baseline([Path(c["audio"]) for c in clips])
     out["signature"] = sig
     try:
         cache.parent.mkdir(parents=True, exist_ok=True)
@@ -503,13 +508,29 @@ def config_accent(cfg: dict, state: dict) -> dict | None:
     else:
         clips = [{k: e["value"] for k, e in summ.items() if isinstance(e, dict) and e.get("value") is not None}]
     legacy = accent.distance_score(clips, tgt)
-    spc, rec = cfg.get("space_clips"), (state.get("target") or {}).get("space")
+    out = dict(legacy)
+    parts: list[tuple[float, float]] = []                 # (weight, score)
+    st = state.get("target") or {}
+    spc, rec = cfg.get("space_clips"), st.get("space")
     if spc and rec:
         from faily.modules import accent_space
         got = accent_space.score(spc, accent_space.targets(rec, (state.get("base") or {}).get("space_clips")))
         if got:
-            return {**got, "markers": legacy["markers"], "legacy": legacy["score"]}
-    return legacy
+            out.update({k: v for k, v in got.items() if k != "score"})
+            out["space_score"] = got["score"]
+            parts.append((ACCENT_SPACE_WEIGHT, got["score"]))
+    ids, tid = cfg.get("id_clips"), st.get("accent_id")
+    if ids and tid:
+        from faily.modules import accent_id
+        got = accent_id.score(ids, tid)
+        if got:
+            out["id"] = got
+            parts.append((1 - ACCENT_SPACE_WEIGHT, got["score"]))
+    if parts:
+        w = sum(a for a, _ in parts)
+        out["score"] = round(sum(a * v for a, v in parts) / w, 1)
+        out["legacy"] = legacy["score"]
+    return out
 
 
 def refit(state: dict, weights: dict | None = None) -> None:
@@ -682,7 +703,7 @@ async def run(
                 cdir = root / re.sub(r"[^\w.~-]", "_", cfg["id"])
                 shutil.rmtree(cdir, ignore_errors=True)
                 cdir.mkdir(parents=True)
-                gen_times, measures, accents, spaces, ok = [], [], [], [], 0
+                gen_times, measures, accents, spaces, ids, ok = [], [], [], [], [], 0
                 for i, line in enumerate(lines):
                     if cancel_flag[0]:
                         break
@@ -706,6 +727,9 @@ async def run(
                         sp = await asyncio.to_thread(_space_markers, dest, line["text"])
                         if sp is not None:
                             spaces.append(sp)
+                        pid = await asyncio.to_thread(_id_classify, dest)
+                        if pid is not None:
+                            ids.append(pid)
                         clip.update({k: m.get(k) for k in ("cer", "sib", "pitch", "pitch_range", "creak", "dur", "words")})
                         if not clip["issues"]:
                             ok += 1
@@ -723,6 +747,7 @@ async def run(
                 cfg["accent"] = _accent_summary(accents)
                 cfg["accent_clips"] = accents               # per clip, so consistency between takes can be scored
                 cfg["space_clips"] = spaces                 # the whole-vowel-space profile per clip (accent_space)
+                cfg["id_clips"] = ids                       # the accent classifier's distribution per clip (accent_id)
                 cfg["fit"] = fit(summ, state["target"], ok, len(lines), accent=config_accent(cfg, state))
                 cfg["summary"] = summ               # keeps its spectrum (ltas), so a changed target can re-fit it
                 cfg["gen_seconds_per_clip"] = round(float(np.median(gen_times)), 1) if gen_times else None
@@ -1072,6 +1097,22 @@ def _space_markers(path: Path, text: str) -> dict | None:
         return None
 
 
+def _id_classify(path: Path) -> list | None:
+    try:
+        from faily.modules import accent_id
+        return accent_id.classify(path)
+    except Exception:                          # noqa: BLE001  (the classifier is extra, never a blocker)
+        return None
+
+
+def _id_baseline(paths: list) -> list | None:
+    try:
+        from faily.modules import accent_id
+        return accent_id.baseline(paths) or None
+    except Exception:                          # noqa: BLE001
+        return None
+
+
 def _space_baseline(pairs: list) -> list | None:
     try:
         from faily.modules import accent_space
@@ -1093,15 +1134,16 @@ def remeasure_accent(char_name: str, state: dict, on_progress=None) -> int:
     configurations were updated; saves the state."""
     n = 0
     root = CHARACTERS_DIR / char_name
-    if not (state.get("target") or {}).get("space"):
+    if not (state.get("target") or {}).get("space") or not (state.get("target") or {}).get("accent_id"):
         state["target"] = target_metrics(char_name)
         n += 1
     rows = [c for c in state.get("configs", []) if c.get("status") == "done"] + [state.get("base") or {}]
-    todo = [c for c in rows if c.get("clips") and not (c.get("accent_clips") and c.get("space_clips"))]
+    todo = [c for c in rows if c.get("clips") and not (c.get("accent_clips") and c.get("space_clips") and
+                                                         (c.get("id_clips") or c is state.get("base")))]
     for i, c in enumerate(todo):
         if on_progress:
             on_progress(i, len(todo))
-        got, spaces = [], []
+        got, spaces, ids = [], [], []
         for clip in c["clips"]:
             if not clip.get("path") or clip["line"] >= len(state["lines"]):
                 continue
@@ -1112,11 +1154,16 @@ def remeasure_accent(char_name: str, state: dict, on_progress=None) -> int:
             sp = _space_markers(root / clip["path"], text)
             if sp is not None:
                 spaces.append(sp)
+            pid = _id_classify(root / clip["path"])
+            if pid is not None:
+                ids.append(pid)
         if got:
             c["accent_clips"] = got
             c["accent"] = _accent_summary(got)
         if spaces:
             c["space_clips"] = spaces
+        if ids:
+            c["id_clips"] = ids
         n += 1
     if n:
         refit(state)

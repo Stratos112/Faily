@@ -4517,7 +4517,8 @@ class TestRepoHygiene(unittest.TestCase):
             if f.suffix not in (".py", ".sh", ".toml", ".md") or f.name in skip or not f.is_file():
                 continue
             text = f.read_text(errors="ignore")
-            hits += [f"{f.relative_to(ROOT)}: {b}" for b in banned if b in text]
+            # speechbrain is back on purpose, for the accent classifier only (modules/accent_id.py)
+            hits += [f"{f.relative_to(ROOT)}: {b}" for b in banned if b in text and not (b == "speechbrain" and f.name == "accent_id.py")]
         self.assertEqual(hits, [])
 
     def test_script_bank_has_no_duplicate_lines(self):
@@ -4589,6 +4590,22 @@ class TestAccentSpace(unittest.TestCase):
         self.assertTrue(all(v[0] == "recordings" for v in t2["classes"].values()))
 
 
+class TestAccentId(unittest.TestCase):
+    """modules/accent_id.py scoring (the classifier itself is not loaded)."""
+
+    def test_clips_on_different_accents_score_below_clips_on_the_target_even_with_the_same_average(self):
+        from faily.modules import accent_id as AI
+        us = [1.0] + [0.0] * 15
+        gb = [0.0, 1.0] + [0.0] * 14
+        target = [us] * 10
+        steady = AI.score([[0.5, 0.5] + [0.0] * 14] * 4, target)         # every take half-British
+        mixed = AI.score([us, gb, us, gb], target)                        # same average, each take one accent
+        self.assertEqual(AI.score([us] * 4, target)["score"], 100.0)
+        self.assertLess(mixed["score"], 60)
+        self.assertGreater(mixed["spread"], steady["spread"])
+        self.assertEqual(AI.top(mixed["mean"], 2)[0][1], 0.5)
+
+
 class TestSamplePlatter(Sandboxed):
     """modules/sample_platter.py: the inflation wizard's backend/settings comparison."""
 
@@ -4597,6 +4614,11 @@ class TestSamplePlatter(Sandboxed):
         from faily.modules import sample_platter as SP
         from faily.modules.vc import BACKENDS
         self.SP, self.B = SP, BACKENDS
+        # never load the accent classifier / measure vowels in these tests (a 2.4 GB model)
+        for name, ret in (("_id_classify", None), ("_id_baseline", None), ("_space_baseline", None)):
+            p = mock.patch.object(SP, name, lambda *a, _r=ret, **k: _r)
+            p.start()
+            self.addCleanup(p.stop)
 
     def test_overall_is_a_rank_so_points_buy_proportional_influence(self):
         """overall is stretched across the platter: a part all configs score alike can't rank them, and
