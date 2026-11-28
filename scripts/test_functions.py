@@ -4519,6 +4519,22 @@ class TestSamplePlatter(Sandboxed):
         from faily.modules.vc import BACKENDS
         self.SP, self.B = SP, BACKENDS
 
+    def test_overall_is_a_rank_so_points_buy_proportional_influence(self):
+        """overall is stretched across the platter: a part all configs score alike can't rank them, and
+        a part with 3x the points moves the ordering 3x as much (absolute mean kept as overall_abs)."""
+        def cfg(i, a, b, c):
+            return {"id": i, "status": "done", "summary": {}, "clips": [], "fit": {"accent": a, "pace": b, "creak": c}}
+        st = {"configs": [cfg("x", 90, 20, 100), cfg("y", 60, 80, 100)]}
+        for k in self.SP.FIT_WEIGHTS:
+            for c in st["configs"]:
+                c["fit"].setdefault(k, None)
+        self.SP._rank(st, {"accent": 0.5, "pace": 0.5, "creak": 0.0, **{k: 0.0 for k in self.SP.FIT_WEIGHTS}} | {"accent": 0.75, "pace": 0.25})
+        x, y = (c["fit"] for c in st["configs"])
+        self.assertEqual((x["overall"], y["overall"]), (75.0, 25.0))
+        self.assertEqual(x["overall_abs"], None)
+        self.SP._rank(st, {k: 0.0 for k in self.SP.FIT_WEIGHTS} | {"accent": 0.25, "pace": 0.75})
+        self.assertGreater(y["overall"], x["overall"])
+
     def test_grids_stay_inside_each_backends_slider_ranges(self):
         for size, grid in self.SP.GRIDS.items():
             for backend, pts in grid.items():

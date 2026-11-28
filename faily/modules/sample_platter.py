@@ -71,6 +71,7 @@ FIT_WEIGHTS = {
     "sibilance": 0.10, "pitch": 0.10, "pace": 0.05, "creak": 0.05, "accent": 0.15,
 }
 DEFAULT_WEIGHTS = dict(FIT_WEIGHTS)
+RANK_MIN_SPREAD = 3.0              # a part whose scores differ by less than this across the platter doesn't rank
 
 
 def current_points() -> dict[str, int]:
@@ -494,6 +495,36 @@ def refit(state: dict, weights: dict | None = None) -> None:
     if base.get("status") == "done" and base.get("summary"):
         ok, total = _usable(base)
         base["fit"] = fit(base["summary"], target, ok, total, weights=W)
+    _rank(state, W)
+
+
+def _rank(state: dict, W: dict) -> None:
+    """Make `overall` a RANK score: each part is stretched across the platter's finished configurations
+    (worst = 0, best = 100) before weighting, so a part's points buy influence in proportion — a
+    part every configuration scores alike can't separate them and drops out. The absolute weighted
+    mean (distance from the recordings) is kept as `overall_abs`. With fewer than two configurations
+    or no part that differs, `overall` stays absolute."""
+    done = [c for c in state.get("configs", []) if c.get("status") == "done" and c.get("fit")]
+    for c in done + [state.get("base") or {}]:
+        if c.get("fit"):
+            c["fit"]["overall_abs"] = c["fit"].get("overall")
+    if len(done) < 2:
+        return
+    span = {}
+    for k in FIT_WEIGHTS:
+        vals = [c["fit"][k] for c in done if c["fit"].get(k) is not None]
+        if len(vals) >= 2 and max(vals) - min(vals) >= RANK_MIN_SPREAD:
+            span[k] = (min(vals), max(vals))
+    if not span:
+        return
+    for c in done + [state.get("base") or {}]:
+        f = c.get("fit")
+        if not f:
+            continue
+        have = {k: max(0.0, min(100.0, 100 * (f[k] - lo) / (hi - lo)))
+                for k, (lo, hi) in span.items() if f.get(k) is not None and W.get(k, 0.0) > 0}
+        w = sum(W[k] for k in have)
+        f["overall"] = round(sum(W[k] * v for k, v in have.items()) / w, 1) if w else None
 
 
 # ── state on disk ────────────────────────────────────────────────────────────
