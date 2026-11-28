@@ -3119,6 +3119,29 @@ class TestAccent(unittest.TestCase):
         base.update(over)
         return {k: {"value": v, "n": 3} for k, v in base.items()}
 
+    def test_distance_score_is_two_sided_and_punishes_takes_that_disagree(self):
+        """ACCENT = per-clip distance from the target in ANY direction: three takes drifting different ways
+        score lower than three takes all slightly off, even when their median sits on the target."""
+        src = {k: dict(v, n=10, spread=0.0) for k, v in self.ref().items()}
+        tgt = self.A.targets(src, None)
+        self.assertTrue(all(t["from"] == "recordings" for t in tgt.values()))
+        on = self.A.distance_score([{"face": 500.0}] * 3, tgt)
+        self.assertEqual(on["score"], 100.0)
+        above = self.A.distance_score([{"face": 500.0 + self.A.FLAG_AT["face"]}], tgt)["score"]
+        below = self.A.distance_score([{"face": 500.0 - self.A.FLAG_AT["face"]}], tgt)["score"]
+        self.assertEqual((above, below), (50.0, 50.0))                     # a flag-width either way
+        steady = self.A.distance_score([{"face": 500.0 + 40}] * 3, tgt)["score"]
+        mixed = self.A.distance_score([{"face": 500.0}, {"face": 500.0 + 150}, {"face": 500.0 - 150}], tgt)["score"]
+        self.assertGreater(steady, mixed)                                  # mean of clips, not the median
+
+    def test_target_uses_recordings_only_where_they_show_the_marker(self):
+        src = {"price": {"value": 40.0, "n": 30, "spread": 10.0}, "pinpen": {"value": 120.0, "n": 1, "spread": None}}
+        base = {"price": {"value": 600.0, "n": 4}, "pinpen": {"value": 250.0, "n": 2}}
+        t = self.A.targets(src, base)
+        self.assertEqual((t["price"]["from"], t["price"]["value"]), ("recordings", 40.0))   # flat glide is hers
+        self.assertEqual((t["pinpen"]["from"], t["pinpen"]["value"]), ("base voice", 250.0))  # 1 word isn't enough
+        self.assertNotIn("face", t)
+
     def test_flags_fire_only_past_their_thresholds(self):
         same = self.A.compare(self.ref(), self.ref(), "Amy")
         self.assertEqual((same["flags"], same["measured"]), ([], 5))
@@ -4508,6 +4531,62 @@ class TestRepoHygiene(unittest.TestCase):
                         dups.append(f"{f.name}: {line!r} (also in {seen[key]})")
                     seen[key] = f.name
         self.assertEqual(dups, [])
+
+
+class TestAccentSpace(unittest.TestCase):
+    """modules/accent_space.py: the whole-vowel-space accent profile (pure parts; the audio measuring is
+    checked by scripts/accent_validation.py on Piper voices of known accents)."""
+
+    def setUp(self):
+        from faily.modules import accent_space as AS
+        self.AS = AS
+
+    def test_classes_come_from_stressed_vowels_in_context(self):
+        vs = self.AS._vowel_info(self.AS.pron("water"))
+        self.assertEqual([self.AS.class_of(v) for v in vs], ["THOUGHT", None])     # unstressed ER: not scored
+        self.assertEqual([self.AS.class_of(v) for v in self.AS._vowel_info(self.AS.pron("pen"))], ["DRESS+n"])
+        self.assertEqual([self.AS.class_of(v) for v in self.AS._vowel_info(self.AS.pron("car"))], [None])   # before r
+        self.assertEqual([self.AS.class_of(v) for v in self.AS._vowel_info(self.AS.pron("bird"))], ["NURSE"])
+
+    def _clips(self, shift=0.0, n_clips=8):
+        rng = np.random.default_rng(0)
+        spec = {"KIT": (400, 2000, 2700), "TRAP": (750, 1700, 2600), "GOOSE": (350, 1100, 2500),
+                "FLEECE": (300, 2300, 3000), "STRUT": (650, 1200, 2500), "LOT": (700, 1000, 2600)}
+        clips = []
+        for _ in range(n_clips):
+            toks = []
+            for c, (a, b, d) in spec.items():
+                for _ in range(2):
+                    f1, f2, f3 = a + rng.normal(0, 15), b + rng.normal(0, 40) + (shift if c == "TRAP" else 0), d
+                    toks.append({"c": c, "f": [f1, f2, f3, f1, f2, f1, f2]})
+            clips.append({"tokens": toks, "rhythm": 55.0, "reduction": 0.8, "flap": [], "contour": None})
+        return clips
+
+    def test_same_voice_scores_high_and_a_moved_class_scores_low(self):
+        tgt = self.AS.targets(self._clips(), None)
+        same = self.AS.score(self._clips(), tgt)
+        self.assertGreater(same["score"], 85)
+        moved = self.AS.score(self._clips(shift=450.0), tgt)           # TRAP's F2 a long way off, either direction
+        # normalising each voice to its own vowel space spreads a little of the move onto the other classes
+        self.assertLess(moved["classes"]["TRAP"], 45)
+        self.assertEqual(min(moved["classes"], key=moved["classes"].get), "TRAP")
+        back = self.AS.score(self._clips(shift=-450.0), tgt)
+        self.assertEqual(min(back["classes"], key=back["classes"].get), "TRAP")
+
+    def test_scaling_a_whole_voice_is_not_an_accent(self):
+        small = self._clips()
+        for c in small:
+            for t in c["tokens"]:
+                t["f"] = [v * 1.18 for v in t["f"]]                    # a shorter vocal tract
+        sc = self.AS.score(small, self.AS.targets(self._clips(), None))
+        self.assertGreater(sc["classes"]["TRAP"], 85)
+
+    def test_rare_classes_fall_back_to_the_base_voice(self):
+        rec = self._clips(n_clips=1)                                    # 2 tokens per class: below MIN_TARGET
+        t = self.AS.targets(rec, self._clips())
+        self.assertTrue(all(v[0] == "base voice" for v in t["classes"].values()))
+        t2 = self.AS.targets(self._clips(), self._clips())
+        self.assertTrue(all(v[0] == "recordings" for v in t2["classes"].values()))
 
 
 class TestSamplePlatter(Sandboxed):

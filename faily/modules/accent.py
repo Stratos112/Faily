@@ -232,12 +232,21 @@ def measure_clip(path: Path, text: str) -> dict[str, list[float]]:
     return marker_values(t, F, windows)
 
 
+def _spread(vals: list[float]) -> float | None:
+    """Robust spread (1.4826 x the median absolute deviation) of a voice's own values for a marker."""
+    if len(vals) < 3:
+        return None
+    a = np.asarray(vals, dtype=float)
+    return round(float(1.4826 * np.median(np.abs(a - np.median(a)))), 1)
+
+
 def summarize(per_clip: list[dict[str, list[float]]]) -> dict:
     """{marker: {"value": median, "n": how many words}} over clips."""
     out = {}
     for k in MARKERS:
         vals = [v for d in per_clip for v in d.get(k, [])]
-        out[k] = {"value": round(float(np.median(vals)), 1) if vals else None, "n": len(vals)}
+        out[k] = {"value": round(float(np.median(vals)), 1) if vals else None, "n": len(vals),
+                  "spread": _spread(vals)}
     kit = [v for d in per_clip for v in d.get("kit", [])]
     pp = out["pinpen"]
     pp["value"] = round(pp["value"] - float(np.median(kit)), 1) if pp["value"] is not None and kit else None
@@ -317,6 +326,82 @@ def compare(acc: dict | None, ref: dict | None, ref_label: str = "the base voice
             flags.append(row["flag"])
         rows[k] = row
     return {"flags": flags, "measured": measured, "rows": rows}
+
+
+# ── distance from the TARGET voice (the platter's ACCENT score) ───────────────
+# The accent part of a platter configuration is how far its clips are from the voice being matched, in ANY
+# direction, clip by clip. Scoring each clip and averaging (rather than scoring the median) is what makes a
+# configuration whose takes each drift a different way score badly: every take is far from the target, even
+# though their median sits on it.
+
+MIN_TARGET_WORDS = 5               # the recordings define a marker only when this many words showed it
+
+
+def targets(source: dict | None, base: dict | None) -> dict:
+    """{marker: {"value", "tol", "from"}}: what each marker is scored against. The character's recordings
+    where they show the marker clearly (enough words, a value a voice can make), otherwise the base voice
+    (General American) as the fallback. `tol` is how far counts as one flag-width away: the flag distance,
+    or the recordings' own spread when that is wider (at most twice the flag distance)."""
+    out = {}
+    for k in MARKERS:
+        lo, hi = PLAUSIBLE[k]
+        for label, summ in (("recordings", source), ("base voice", base)):
+            e = (summ or {}).get(k) or {}
+            v = e.get("value")
+            if v is None or not lo <= v <= hi:
+                continue
+            if label == "recordings" and (e.get("n") or 0) < MIN_TARGET_WORDS:
+                continue
+            if label == "base voice" and v < MIN_REF.get(k, -1e9):
+                continue
+            if k in ("price", "r", "pinpen"):
+                flag = (1 - FLAG_AT[k]) * max(abs(v), MIN_REF[k])
+            else:
+                flag = FLAG_AT[k]
+            # the recordings' own spread widens the tolerance, but only up to twice the flag distance: casual
+            # speech scatters these measures so much (a 550 Hz spread on the "I" glide) that an uncapped
+            # tolerance would make the marker accept anything
+            tol = min(2 * flag, max(flag, (e.get("spread") or 0.0) if label == "recordings" else 0.0))
+            out[k] = {"value": v, "tol": round(tol, 1), "from": label}
+            break
+    return out
+
+
+def clip_values(raw: dict[str, list[float]], kit_fallback: float | None = None) -> dict[str, float]:
+    """One clip's value per marker (median of its words; pin-pen = its ten/when vowel minus its own kit/in vowel,
+    or the pooled kit when the clip has none)."""
+    out = {}
+    for k in MARKERS:
+        vals = raw.get(k) or []
+        if not vals:
+            continue
+        v = float(np.median(vals))
+        if k == "pinpen":
+            kit = raw.get("kit") or []
+            ref = float(np.median(kit)) if kit else kit_fallback
+            if ref is None:
+                continue
+            v -= ref
+        out[k] = v
+    return out
+
+
+def distance_score(clips: list[dict[str, float]], tgt: dict) -> dict:
+    """{"score": 0-100 or None, "markers": {m: score}, "clips": {m: [per-clip scores]}, "targets": tgt}.
+    Per clip and marker: within half a flag-width of the target = 100, one = 50, 1.5 = 0 — above or below.
+    A marker's score is the mean over the clips that show it; the overall is the mean of the markers."""
+    per: dict[str, list[float]] = {}
+    for c in clips:
+        for k, v in c.items():
+            t = tgt.get(k)
+            lo, hi = PLAUSIBLE[k]
+            if t is None or not lo <= v <= hi:
+                continue
+            d = abs(v - t["value"]) / t["tol"]
+            per.setdefault(k, []).append(round(max(0.0, min(100.0, 100 * (1 - max(0.0, d - 0.5)))), 1))
+    marks = {k: round(float(np.mean(v)), 1) for k, v in per.items()}
+    return {"score": round(float(np.mean(list(marks.values()))), 1) if marks else None,
+            "markers": marks, "clips": per, "targets": tgt}
 
 
 # ── single clips (the qualify screen) ────────────────────────────────────────

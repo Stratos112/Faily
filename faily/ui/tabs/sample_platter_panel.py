@@ -537,6 +537,7 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
                          "keeps the base voice's version of it.").classes(_DIM + " leading-snug")
                 _bars(base.get("fit") or {}, base.get("summary") or {})
                 _play_buttons(base.get("clips") or [])
+                _source_accent()
                 if base.get("accent"):
                     from faily.modules import accent as A
                     ui.label("ACCENT REFERENCE — every configuration's accent markers are compared with these").classes(_LBL + " mt-1")
@@ -606,6 +607,42 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
                         "dense header-class='text-[#aaa] font-mono text-[11px] px-0'").classes("w-full"):
                     _render_strategy(c)
 
+    def _source_accent():
+        """The accent analysis of the SOURCE voice (the recordings) on the five markers: what the ACCENT score
+        measures every configuration's clips against."""
+        from faily.modules import accent as A
+        src = ((state.get("target") or {}).get("accent")) or {}
+        base_acc = (state.get("base") or {}).get("accent")
+        if not src:
+            return
+        tgt = A.targets(src, base_acc)
+        with ui.column().classes("w-full gap-1 mt-1"):
+            ui.label("SOURCE VOICE ACCENT — the target every configuration's accent is measured against").classes(_LBL)
+            with ui.grid(columns="96px 76px 44px 80px").classes("gap-x-2 gap-y-0 items-center"):
+                for h in ("MARKER", "VALUE ± SPREAD", "WORDS", "TARGET FROM"):
+                    ui.label(h).classes("text-[#555] font-mono text-[9px] tracking-widest")
+                for k, m in A.MARKERS.items():
+                    e = src.get(k) or {}
+                    v, sp, n = e.get("value"), e.get("spread"), e.get("n") or 0
+                    ui.label(m["label"]).classes("text-[#aaa] font-mono text-[10px]").tooltip(m["what"])
+                    ui.label("–" if v is None else f"{v:.0f}" + (f" ± {sp:.0f}" if sp else "")).classes(
+                        "text-[#f0efec] font-mono text-[10px]")
+                    ui.label(str(n)).classes("text-[#f0efec] font-mono text-[10px]")
+                    t = tgt.get(k)
+                    ui.label("none" if t is None else t["from"]).classes(
+                        ("text-amber-300" if t and t["from"] != "recordings" else "text-[#cfe0cf]") + " font-mono text-[10px]")
+            rec_space = (state.get("target") or {}).get("space")
+            if rec_space:
+                from faily.modules import accent_space as AS
+                by = AS._by_class(rec_space)
+                ui.label("VOWEL SPACE — stressed vowels found in the recordings (tokens per class; a class under "
+                         f"{AS.MIN_TARGET} is scored against the base voice instead)").classes(_LBL + " mt-1")
+                ui.label("  ".join(f"{c} {len(by.get(c, ()))}" for c in AS.CLASSES)).classes(
+                    "text-[#aaa] font-mono text-[9px] leading-snug")
+            ui.label(f"Hz, over the recordings' marker words. A marker the recordings show too rarely (under "
+                     f"{A.MIN_TARGET_WORDS} words) or implausibly is scored against the base voice instead.").classes(
+                "text-[#555] font-mono text-[9px] leading-snug")
+
     def _accent_block(c: dict):
         """Five vowel / r markers vs the base voice saying the same sentence (modules/accent.py)."""
         from faily.modules import accent as A
@@ -624,8 +661,22 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
                          "Sample a new platter.").classes(_DIM + " leading-snug")
                 return
             base_name = base.get("label") or "base"
-            with ui.grid(columns="96px 52px 52px 56px").classes("gap-x-2 gap-y-0 items-center"):
-                for h in ("MARKER", "CLIPS", base_name.upper()[:7], "RECORD."):
+            ds = SP.config_accent(c, state) or {}
+            if ds.get("groups"):
+                from faily.modules import accent_space as AS
+                with ui.row().classes("w-full gap-x-3 gap-y-0 items-center"):
+                    for g, v in ds["groups"].items():
+                        ui.label(f"{AS.LABELS[g]} {v:.0f}").classes(
+                            ("text-amber-300" if v < 60 else "text-[#cfe0cf]") + " font-mono text-[10px]")
+                worst = sorted(list(ds.get("classes", {}).items()) + list(ds.get("timing", {}).items()), key=lambda kv: kv[1])[:4]
+                if worst:
+                    ui.label("furthest from the target: " + ", ".join(f"{k} {v:.0f}" for k, v in worst)).classes(
+                        "text-[#777] font-mono text-[9px] leading-snug").tooltip(
+                        "Vowel classes are the lexical sets (KIT, TRAP, GOOSE…; +n = before n), measured on every "
+                        "stressed vowel of every clip with each voice's formants normalised to its own vowel space; "
+                        "rhythm / reduction / flap / contour are timing measures. Each token is scored against the target.")
+            with ui.grid(columns="96px 52px 52px 56px 48px").classes("gap-x-2 gap-y-0 items-center"):
+                for h in ("MARKER", "CLIPS", base_name.upper()[:7], "RECORD.", "SCORE"):
                     ui.label(h).classes("text-[#555] font-mono text-[9px] tracking-widest")
                 for k, m in A.MARKERS.items():
                     row = acc["rows"][k]
@@ -633,12 +684,18 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
                                                  + " font-mono text-[10px]").tooltip(m["what"])
                     for v in (row["value"], row["ref"], (rec.get(k) or {}).get("value")):
                         ui.label("–" if v is None else f"{v:.0f}").classes("text-[#f0efec] font-mono text-[10px]")
+                    sc = (ds.get("markers") or {}).get(k)
+                    ui.label("–" if sc is None else f"{sc:.0f}").classes(
+                        ("text-amber-300" if sc is not None and sc < 60 else "text-[#cfe0cf]") + " font-mono text-[10px]").tooltip(
+                        "Mean over this configuration's clips of the distance from the target (either direction); "
+                        "a low score with the CLIPS value near the target means the takes disagree with each other.")
             for f in acc["flags"]:
                 ui.label("⚠ " + f).classes("text-amber-300 font-mono text-[10px] leading-snug")
             ui.label(f"Hz, measured on the accent sentence (“{A.MARKER_LINE}”) against {base_name} saying it — a "
-                     "General American reference. The recordings' column is casual speech, where “I”, “for”, “her” "
-                     "are naturally reduced, so it's shown but not compared. A rough check of five markers, not an "
-                     "accent classifier.").classes("text-[#555] font-mono text-[9px] leading-snug")
+                     "General American reference (the flags above). SCORE is each clip's distance from the TARGET — the "
+                     "recordings where they show the marker, else the base voice — averaged over the clips, so takes "
+                     "that each drift a different way score low. A rough check of five markers, not an accent "
+                     "classifier.").classes("text-[#555] font-mono text-[9px] leading-snug")
 
     def _blend_editor():
         members = SP.blend(state)

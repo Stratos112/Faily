@@ -22,7 +22,7 @@ def raw_text(part: str, s: dict, t: dict, f: dict) -> str:
         "pitch": "median pitch " + pair("pitch", "Hz", "{:.0f}"),
         "pace": pair("wps", "words/s", "{:.2f}"),
         "creak": "creak " + pair("creak", "% of voiced frames"),
-        "accent": "accent markers vs the base voice saying the same words (see ACCENT)",
+        "accent": "accent markers vs the target voice, per clip (see ACCENT)",
     }.get(part, "")
 
 
