@@ -3848,6 +3848,51 @@ class TestHubUi(Sandboxed):
         IM.discard_stage(stage); IM.discard_stage(other)
         ID._SESSIONS.pop("alice", None)
 
+    def test_a_review_remembers_decisions_and_can_add_only_reviewed_clips(self):
+        from faily.modules import inflation as inf, importer as IM
+        make_mixed("alice")
+        before = len([c for c in C.get_ref_chain("alice") if c.get("source") == "inflated"])
+        d = SANDBOX / "_fixtures" / "rev"
+        cands = [inf.InflatedCandidate("nasals", f"Reviewed line {i}.", write_wav(d / f"r{i}.wav", speechish(2.0, seed=i)),
+                                       backend="f5_tts", batch="B2") for i in range(4)]
+        stage = IM.stage_inflated(cands, "", "alice")
+        keys = [c["file"] for c in json.loads((P.CHARACTERS_DIR / stage / "config.json").read_text())["ref_clips"]]
+        IM.record_review(stage, keys[0], "accepted")
+        IM.record_review(stage, keys[1], "kept")
+        self.assertEqual(IM.review_decisions(stage), {keys[0]: "accepted", keys[1]: "kept"})   # survives a reload
+        IM.record_review(stage, keys[1], None)
+        IM.record_review(stage, keys[1], "kept")
+        result = IM.commit_stage(stage, "alice", False, keys={keys[0], keys[1]})             # ADD ONLY THE 2 I REVIEWED
+        self.assertEqual(result["added"], 2)
+        after = [c for c in C.get_ref_chain("alice") if c.get("source") == "inflated"]
+        self.assertEqual(len(after), before + 2)
+        self.assertFalse((P.CHARACTERS_DIR / stage).exists())                                 # the rest went with the stage
+
+    @regression("Reviewing a generated batch BY HAND only showed the flagged clips; the rest (~25 of a 107-clip batch) "
+                "were added at the end without being shown.",
+                "Keep stage_inflated(review_all=True) from QUALIFY BY HAND and the review's show_all queue.")
+    def test_review_by_hand_shows_every_clip(self):
+        import inspect
+        from faily.modules import inflation as inf, importer as IM
+        from faily.ui.tabs import inflation_dialog as ID
+        make_mixed("alice")
+        d = SANDBOX / "_fixtures" / "all"
+        cands = [inf.InflatedCandidate("nasals", f"Every line {i}.", write_wav(d / f"e{i}.wav", speechish(2.0, seed=i)),
+                                       backend="f5_tts", batch="B3") for i in range(2)]
+        by_hand = IM.stage_inflated(cands, "", "alice", True)
+        flagged_only = IM.stage_inflated(cands, "", "alice")
+        self.assertTrue(IM.review_all(by_hand))
+        self.assertFalse(IM.review_all(flagged_only))
+        self.assertIn('stage_inflated, picked, "", char_name, True', inspect.getsource(ID.open_inflation_dialog))
+        IM.discard_stage(by_hand); IM.discard_stage(flagged_only)
+
+    def test_qualify_review_wiring(self):
+        import inspect
+        from faily.ui.tabs import qualify_dialog as QD
+        src = inspect.getsource(QD.open_qualify_dialog)
+        for want in ('"IGNORE"', "k not in decided", "ADD ONLY THE", "IM.record_review(char_name, key", "show_all or"):
+            self.assertIn(want, src)
+
     def test_discarding_starts_clean(self):
         from faily.modules import inflation as inf
         from faily.ui.tabs import inflation_dialog as ID

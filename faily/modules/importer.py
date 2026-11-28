@@ -55,7 +55,7 @@ def stage_slices(slices: list[tuple[Path, Slice]], source: Path) -> str:
     return name
 
 
-def stage_inflated(candidates: list, name_hint: str = "", target: str | None = None) -> str:
+def stage_inflated(candidates: list, name_hint: str = "", target: str | None = None, review_all: bool = False) -> str:
     """Stage freshly inflated clips (InflatedCandidates) so they can go through the
     same qualification as an import before joining the pool. Their script is the transcript;
     source/category are kept so they are still inflated data after commit_stage(). `target` (the
@@ -77,6 +77,7 @@ def stage_inflated(candidates: list, name_hint: str = "", target: str | None = N
     (d / "config.json").write_text(json.dumps({
         "name": name, "created": datetime.now().isoformat(), "ref_clips": clips,
         **({"stage_target": target, "stage_kind": "inflated"} if target else {}),
+        **({"review_all": True} if review_all else {}),        # reviewed by hand: show EVERY clip, not just flagged ones
     }, indent=2))
     return name
 
@@ -162,13 +163,45 @@ def promote_draft(draft: str, name: str) -> str:
     return name
 
 
-def commit_stage(stage: str, target: str, is_new: bool) -> dict:
-    """Move the staged clips into character `target`.
+def record_review(stage: str, key: str, decision: str | None) -> None:
+    """Remember what the review decided for a staged clip ("accepted" / "kept"), in the stage's config, so a
+    resumed review doesn't ask again and the end can add just the reviewed clips."""
+    p = C.CHARACTERS_DIR / stage / "config.json"
+    try:
+        cfg = json.loads(p.read_text())
+    except (OSError, ValueError):
+        return
+    review = cfg.setdefault("review", {})
+    if decision:
+        review[key] = decision
+    else:
+        review.pop(key, None)
+    p.write_text(json.dumps(cfg, indent=2))
+
+
+def review_all(stage: str) -> bool:
+    """The batch was sent to review BY HAND: the review steps through every clip, not only flagged ones."""
+    try:
+        return bool(json.loads((C.CHARACTERS_DIR / stage / "config.json").read_text()).get("review_all"))
+    except (OSError, ValueError):
+        return False
+
+
+def review_decisions(stage: str) -> dict[str, str]:
+    try:
+        return dict(json.loads((C.CHARACTERS_DIR / stage / "config.json").read_text()).get("review") or {})
+    except (OSError, ValueError):
+        return {}
+
+
+def commit_stage(stage: str, target: str, is_new: bool, keys: set[str] | None = None) -> dict:
+    """Move the staged clips into character `target` — all of them, or only those whose file key is in
+    `keys` (the rest are discarded with the stage).
     New character: its primary reference is the first clip and the rest are ref clips.
     Existing: every clip is added as a ref clip. Returns counts and deletes the stage."""
     from faily.modules.qualify import own_clips
 
-    clips = own_clips(stage)
+    clips = [c for c in own_clips(stage) if keys is None or c.key in keys]
     # inflated clips staged by stage_inflated() stay inflated (source/category); imports are "import"
     tags = {e["audio"]: (e.get("source") or "import", e.get("category", ""), e.get("backend", ""), e.get("batch", ""))
             for e in C.get_ref_chain(stage) if e["owner"] == stage}

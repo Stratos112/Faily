@@ -815,7 +815,7 @@ def open_inflation_dialog(char_name: str, on_committed: Callable[[], None], pres
                         return
                     qualify_btn.disable(); commit_btn.disable()
                     try:
-                        stage = await ni_run.io_bound(stage_inflated, picked, "", char_name)
+                        stage = await ni_run.io_bound(stage_inflated, picked, "", char_name, True)   # by hand: show every clip
                     except Exception as exc:
                         show_error(exc)
                         qualify_btn.enable(); commit_btn.enable()

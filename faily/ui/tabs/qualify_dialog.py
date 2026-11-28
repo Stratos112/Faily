@@ -4,7 +4,7 @@ QUALIFY EVERYTHING analyzes the clips (volume/clipping, leading/trailing silence
 noise, transcripts that disagree with what Whisper hears), then shows each clip that
 needs attention on ONE screen: a headline of everything wrong with it ("6.6 dB too
 loud · 1.4 s of silence at the end · 2 transcript differences") and a control for each
-fix. ACCEPT applies the fixes that are ticked, IGNORE leaves the clip alone, DELETE
+fix. ACCEPT applies the fixes that are ticked, IGNORE leaves the clip alone (it is still added), DELETE
 removes it. Nothing is applied without you looking at it. Logic lives in
 faily/modules/qualify.py.
 """
@@ -164,6 +164,13 @@ def open_qualify_dialog(char_name: str, on_done=lambda: None, staging: dict | No
     queue: list[str] = []                          # clip keys in review order
     pos = [0]
     stats = {"accepted": 0, "ignored": 0, "deleted": 0}
+    # staged clips: what the review decided per clip ("accepted" / "kept"), saved in the stage so a resumed
+    # review skips them and the end can add just the reviewed ones
+    from faily.modules import importer as IM
+    decided: dict = IM.review_decisions(char_name) if staging else {}
+    # a batch sent to review BY HAND shows every clip (not only flagged ones) — before, unflagged clips were
+    # added at the end without ever being shown (~25 of a 107-clip batch on eg2)
+    show_all = bool(staging) and (bool(staging.get("show_all")) or IM.review_all(char_name))
     state = {"analyzing": False}
     prog = {"text": "", "frac": 0.0}
     cancel = [False]
@@ -282,9 +289,38 @@ def open_qualify_dialog(char_name: str, on_done=lambda: None, staging: dict | No
         if any(stats.values()):
             on_done()
 
-    def _commit():
+    def _breakdown() -> tuple[set, int, int, int]:
+        """(reviewed keys, accepted, kept as is, never shown) over the clips still staged."""
+        reviewed = {k for k in clips if k in decided}
+        acc = sum(1 for k in reviewed if decided[k] == "accepted")
+        return reviewed, acc, len(reviewed) - acc, len(clips) - len(reviewed)
+
+    def _add_choices(self_center: bool = False, after=None):
+        """What's in the stage and the two ways to add it — everything left, or only what was reviewed."""
+        reviewed, acc, kept, unseen = _breakdown()
+        missing = sum(1 for c in clips.values() if not c.transcript.strip())
+        align = " self-center" if self_center else ""
+        ui.label(f"{len(clips)} clip{'s' if len(clips) != 1 else ''} in this batch: {acc} accepted · {kept} ignored · "
+                 f"{unseen} never shown (nothing was flagged on them) · {stats['deleted']} deleted this session"
+                 + (f" — {missing} without a transcript" if missing else "")).classes(
+            "text-[#999] font-mono text-[11px] max-w-xl" + align)
+        target = staging["target"].upper()
+        with ui.row().classes("gap-2 mt-2" + align):
+            ui.button(f"ADD ALL {len(clips)} TO {target}", icon="playlist_add",
+                      on_click=lambda: ((after() if after else None), _commit())).props(
+                "color=amber unelevated").classes("font-mono tracking-widest").tooltip(
+                "Everything still in the batch: accepted, ignored, and the ones never shown")
+            if reviewed and unseen:
+                ui.button(f"ADD ONLY THE {len(reviewed)} I REVIEWED", icon="playlist_add_check",
+                          on_click=lambda: ((after() if after else None), _commit(reviewed))).props(
+                    "outline color=amber").classes("font-mono tracking-widest").tooltip(
+                    "Accepted + ignored; the never-shown ones are dropped with the batch")
+            ui.button("DISCARD ALL", icon="delete_outline", on_click=lambda: ((after() if after else None), _discard())).props(
+                "flat color=negative").classes("font-mono tracking-widest")
+
+    def _commit(keys: set | None = None):
         try:
-            result = commit_stage(char_name, staging["target"], staging["is_new"])
+            result = commit_stage(char_name, staging["target"], staging["is_new"], keys=keys)
         except Exception as exc:
             show_error(exc)
             return
@@ -304,19 +340,18 @@ def open_qualify_dialog(char_name: str, on_done=lambda: None, staging: dict | No
         missing = sum(1 for c in clips.values() if not c.transcript.strip())
         with ui.dialog() as d, ui.card().classes("bg-[#1a1a1a] border border-[#333] gap-3"):
             ui.label("LEAVE THE IMPORT?").classes("text-white font-mono text-xs tracking-widest")
-            ui.label(
-                f"{len(clips)} {noun} are staged"
-                + (f", {missing} without a transcript (they can't be used for training until given one)" if missing else "")
-                + ". Ones you haven't reviewed are added as they are."
-            ).classes("text-[#888] font-mono text-[11px] max-w-md")
+            if missing:
+                ui.label(f"{missing} {noun} have no transcript — they can't be used for training until given one.").classes(
+                    "text-[#888] font-mono text-[11px] max-w-md")
+            _add_choices(after=d.close)
             with ui.row().classes("w-full justify-end gap-2"):
                 ui.button("KEEP REVIEWING", on_click=d.close).props("flat dense color=grey")
-                ui.button("DISCARD ALL", on_click=lambda: (d.close(), _discard())).props("flat dense color=negative")
-                ui.button(f"ADD {len(clips)}", icon="playlist_add", on_click=lambda: (d.close(), _commit())).props(
-                    "color=amber unelevated dense")
         d.open()
 
-    def _advance(kind: str):
+    def _advance(kind: str, key: str | None = None):
+        if staging and key and kind in ("accepted", "ignored"):
+            decided[key] = "accepted" if kind == "accepted" else "kept"
+            IM.record_review(char_name, key, decided[key])
         stats[kind] += 1
         pos[0] += 1
         _show()
@@ -326,6 +361,9 @@ def open_qualify_dialog(char_name: str, on_done=lambda: None, staging: dict | No
         clip = clips[key]
         if not K.delete_clip(char_name, clip):
             return
+        if staging:
+            decided.pop(key, None)
+            IM.record_review(char_name, key, None)
         clips.pop(key, None)
         ui.notify(f"Deleted {clip.audio.stem} (kept in refs_trash/)", timeout=2500)
         _advance("deleted")
@@ -401,7 +439,7 @@ def open_qualify_dialog(char_name: str, on_done=lambda: None, staging: dict | No
             except Exception as exc:
                 show_error(exc)
                 return
-            _advance("accepted" if did else "ignored")
+            _advance("accepted" if did else "ignored", cur.key)
 
         def preview():
             gain, t0, t1, mute = ed.audio_args()
@@ -411,7 +449,7 @@ def open_qualify_dialog(char_name: str, on_done=lambda: None, staging: dict | No
             ui.button("ACCEPT", icon="check", on_click=accept).props("color=amber unelevated").classes(
                 "font-mono tracking-widest"
             ).tooltip("Apply the ticked sections to this clip")
-            ui.button("IGNORE", icon="skip_next", on_click=lambda: _advance("ignored")).props(
+            ui.button("IGNORE", icon="skip_next", on_click=lambda: _advance("ignored", key)).props(
                 "outline color=grey"
             ).classes("font-mono tracking-widest")
             ui.button("PREVIEW", icon="volume_up", on_click=preview).props("flat dense color=grey").classes(
@@ -437,16 +475,7 @@ def open_qualify_dialog(char_name: str, on_done=lambda: None, staging: dict | No
                     "That's everything." if any(stats.values()) else "Nothing needed changing."
                 ).classes("text-white font-mono text-sm self-center")
                 if staging:
-                    missing = sum(1 for c in clips.values() if not c.transcript.strip())
-                    ui.label(f"{len(clips)} clip{'s' if len(clips) != 1 else ''} ready"
-                             + (f" — {missing} without a transcript" if missing else "")).classes(
-                        "text-[#888] font-mono text-[11px] self-center"
-                    )
-                    with ui.row().classes("self-center gap-2 mt-2"):
-                        ui.button(f"ADD {len(clips)} TO {staging['target'].upper()}", icon="playlist_add",
-                                  on_click=_commit).props("color=amber unelevated").classes("font-mono tracking-widest")
-                        ui.button("DISCARD ALL", icon="delete_outline", on_click=_discard).props(
-                            "flat color=negative").classes("font-mono tracking-widest")
+                    _add_choices(self_center=True)
                 else:
                     ui.button("DONE", icon="check", on_click=_close).props("color=amber unelevated").classes(
                         "font-mono tracking-widest self-center mt-2"
@@ -578,8 +607,12 @@ def open_qualify_dialog(char_name: str, on_done=lambda: None, staging: dict | No
                     by_clip.setdefault(k, {})[p] = sug
         for sug in by_clip.values():
             _fold_audit_into_trim(sug)
-        queue[:] = [k for k in clips if k in by_clip
-                    and (include_clean is not None and include_clean.value or _needs_attention(by_clip[k]))]   # file order
+        if show_all:
+            for k in clips:
+                by_clip.setdefault(k, {})
+        queue[:] = [k for k in clips if k in by_clip and k not in decided
+                    and (show_all or include_clean is not None and include_clean.value
+                         or _needs_attention(by_clip[k]))]   # file order
         pos[0] = 0
         progress_box.set_visibility(False)
         review_box.set_visibility(True)
