@@ -229,6 +229,7 @@ def open_inflation_dialog(char_name: str, on_committed: Callable[[], None], pres
     _backend: list[str] = [first_backend]
     _param1: list[float] = [BACKENDS[first_backend]["param1"]["default"]]
     _param2: list[float] = [BACKENDS[first_backend]["param2"]["default"]]
+    _remembered: dict[str, tuple[float, float]] = {}      # each backend's slider values, kept while you flip between them
     _lines: list[ScriptLine] = []
     _candidates: list[InflatedCandidate] = []
     _cancel: list[bool] = [False]
@@ -249,6 +250,9 @@ def open_inflation_dialog(char_name: str, on_committed: Callable[[], None], pres
             _backend[0] = resume["backend"]
             _param1[0] = resume.get("param1", BACKENDS[_backend[0]]["param1"]["default"])
             _param2[0] = resume.get("param2", BACKENDS[_backend[0]]["param2"]["default"])
+        for k, v in (resume.get("remembered") or {}).items():
+            if k in BACKENDS and len(v) == 2:
+                _remembered[k] = (float(v[0]), float(v[1]))
         _lines[:] = [ScriptLine(d["category"], d["text"]) for d in resume.get("lines", [])]
         _candidates[:] = resume["candidates"]
         _started[0] = True
@@ -287,6 +291,7 @@ def open_inflation_dialog(char_name: str, on_committed: Callable[[], None], pres
             try:
                 save_session(staging_dir, {
                     "phase": _phase[0], "backend": _backend[0], "param1": _param1[0], "param2": _param2[0],
+                    "remembered": {k: list(v) for k, v in _remembered.items()},
                     "count": _count[0], "weights": {k: w[0] for k, w in _weights.items()},
                     "lines": [{"category": l.category, "text": l.text} for l in _lines],
                 }, _candidates)
@@ -445,15 +450,20 @@ def open_inflation_dialog(char_name: str, on_committed: Callable[[], None], pres
                                 )
                                 def _on_change(e, pval=pval, lbl=lbl, step=p["step"]):
                                     pval[0] = e.value
+                                    _remembered[_backend[0]] = (_param1[0], _param2[0])
+                                    _save_soon()
                                     lbl.set_text(f"{e.value:.2f}" if step < 1 else str(int(e.value)))
                                 ui.slider(
                                     min=p["min"], max=p["max"], step=p["step"],
                                     value=pval[0], on_change=_on_change,
                                 ).classes("flex-grow").props("color=amber")
+                    _remembered[_backend[0]] = (_param1[0], _param2[0])
 
                 def _on_backend(key: str):
+                    _remembered[_backend[0]] = (_param1[0], _param2[0])      # keep what was set on the one we're leaving
                     _backend[0] = key
-                    _rebuild_params()
+                    _rebuild_params(_remembered.get(key))                  # back to its own values, defaults the first time
+                    _save_soon()
 
                 def _build_picker():
                     picker_box.clear()

@@ -404,6 +404,10 @@ def target_metrics(char_name: str, use_cache: bool = True) -> dict:
                 if hit.get("accent_id") is None:               # cached before the accent classifier existed
                     hit["accent_id"] = _id_baseline([Path(c["audio"]) for c in clips])
                     cache.write_text(json.dumps(hit))
+                if not _target_has_lisp(hit):                  # cached before the s -> th lisp measure existed
+                    from faily.modules import accent
+                    hit["accent"] = accent.baseline([(Path(c["audio"]), c.get("transcript", "")) for c in clips])
+                    hit["space"] = None
                 if hit.get("space") is None:                   # cached before the accent profile existed
                     hit["space"] = _space_baseline([(Path(c["audio"]), c.get("transcript", "")) for c in clips])
                     cache.write_text(json.dumps(hit))
@@ -1128,18 +1132,33 @@ def _accent_summary(per_clip: list[dict]) -> dict | None:
     return accent.summarize(per_clip)
 
 
+def _has_lisp(c: dict) -> bool:
+    """Measured since the s -> th lisp marker existed (its clips carry the key)."""
+    a, sp = c.get("accent_clips") or [], c.get("space_clips") or []
+    return bool(a and sp and "lisp" in a[0] and "rw" in a[0] and "sibilant" in sp[0])
+
+
+def _target_has_lisp(t: dict | None) -> bool:
+    t = t or {}
+    sp = t.get("space") or []
+    return bool("lisp" in (t.get("accent") or {}) and "by_word" in ((t.get("accent") or {}).get("r") or {})
+                and sp and "sibilant" in sp[0])
+
+
 def remeasure_accent(char_name: str, state: dict, on_progress=None) -> int:
     """Fill in what older platters lack, from the clips on disk: per-clip word markers (`accent_clips`), the
     vowel-space profile (`space_clips`) and the recordings' profile in the target. Returns how many
     configurations were updated; saves the state."""
     n = 0
     root = CHARACTERS_DIR / char_name
-    if not (state.get("target") or {}).get("space") or not (state.get("target") or {}).get("accent_id"):
+    if (not (state.get("target") or {}).get("space") or not (state.get("target") or {}).get("accent_id")
+            or not _target_has_lisp(state.get("target"))):
         state["target"] = target_metrics(char_name)
         n += 1
     rows = [c for c in state.get("configs", []) if c.get("status") == "done"] + [state.get("base") or {}]
     todo = [c for c in rows if c.get("clips") and not (c.get("accent_clips") and c.get("space_clips") and
-                                                         (c.get("id_clips") or c is state.get("base")))]
+                                                         (c.get("id_clips") or c is state.get("base")) and
+                                                         _has_lisp(c))]
     for i, c in enumerate(todo):
         if on_progress:
             on_progress(i, len(todo))
@@ -1154,7 +1173,7 @@ def remeasure_accent(char_name: str, state: dict, on_progress=None) -> int:
             sp = _space_markers(root / clip["path"], text)
             if sp is not None:
                 spaces.append(sp)
-            pid = _id_classify(root / clip["path"])
+            pid = None if c.get("id_clips") or c is state.get("base") else _id_classify(root / clip["path"])
             if pid is not None:
                 ids.append(pid)
         if got:

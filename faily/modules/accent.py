@@ -15,6 +15,7 @@ tracker via parselmouth):
   PIN-PEN      "ten / when / then"    F1 of that vowel before n minus F1 of "is / in / it": General
                vs "is / in / it"      American keeps a gap; Southern / Appalachian merges "pen" into "pin".
   MOUTH onset  "how / down / about"   F2 at the start of the vowel: Southern / Appalachian fronts it ("haow").
+  S -> TH LISP "say / see / sun"      where the s's hiss sits (spectral centre, 2-8 kHz): a lisp (th) hisses lower and flatter.
 
 Words are found with the wav2vec2 aligner auto-qualify already uses; every sample platter adds
 MARKER_LINE, which has all of them. The baseline is the same words in the character's own
@@ -29,7 +30,7 @@ from pathlib import Path
 import numpy as np
 
 MARKER_LINE = ("Why would I buy a new bike today, when they say the car is far from here? "
-               "Then again, how about ten, down in town?")
+               "Then again, how about ten, down in town? Sally sees seven sunny streets.")
 
 # Each marker: explicit "words", plus optional rules — "contains": pieces a word may contain (the
 # measurement then uses just that piece's share of the word: "yesterDAY", "tonIGHt", "arOUnd"), and
@@ -66,6 +67,12 @@ MARKERS = {
               "words": _W("HOW NOW DOWN TOWN HOUSE LOUD MOUTH SOUTH COUCH CLOUD PROUD ALLOW COW WOW HOUR OUR POWER "
                           "TOWER FLOWER SHOWER TOWEL BROWN CROWN DOUBT COUNT AMOUNT MOUNTAIN OUNCE BOUNCE"),
               "contains": ("OUND", "OUT")},             # found, around, sound, ground, about, without, shout…
+    "lisp": {"label": "S → TH LISP", "unit": "Hz", "what": "where the hiss of the s in “say / see / sun / seven” sits "
+             "(a lisp, s → th, drops it)",
+             "words": _W("SAY SEE SEEN SO SIT SUN SUNNY SUNDAY SEVEN SALLY SEES SIX SAME SOME SOON SIDE SAID SEND "
+                         "SENT SIMPLE SINCE SISTER SMALL SMILE SOFT SONG SORRY SOUND SOUTH SPEAK SPEND STAY STILL "
+                         "STORY STREET STREETS STRONG SUMMER"),
+             "starts": ("S",), "not_starts": ("SH", "SU", "SCH", "SC")},   # sun/sunny/sunday listed; sure/sugar excluded
 }
 # Where each flag fires (relative to the reference: the base voice saying the same words). Tuned ~20%
 # more sensitive than the first version (2026-11-24, at the user's request). The accent score uses the
@@ -77,6 +84,7 @@ FLAG_AT = {
     "pinpen": 0.42,         # "ten" vs "in" gap below 42% of the reference's (0.5 flagged the American controls:
                             # Lessac's gap is 49% of Amy's — two American voices differ that much here)
     "mouth": 200.0,         # vowel starts > 200 Hz further forward (F2)
+    "lisp": 0.88,           # the s's hiss centre below 88% of the reference's (a th hisses lower and flatter)
 }
 RECORDING_CLIPS = 30                # recordings searched for marker words (baseline)
 PAD_BEFORE, PAD_AFTER = 0.06, 0.12  # widen the aligner's character spikes into the word, never past a neighbour
@@ -157,6 +165,9 @@ def match(word: str, marker: str) -> tuple[float, float] | None:
             return _part_of(word, piece)
     if any(word.endswith(e) for e in m.get("ends", ())) and len(word) >= 3 and word[-3] not in "R":
         return 0.0, 1.0
+    if (len(word) >= 3 and any(word.startswith(e) for e in m.get("starts", ()))
+            and not any(word.startswith(e) for e in m.get("not_starts", ()))):
+        return 0.0, 1.0
     return None
 
 
@@ -183,6 +194,7 @@ def marker_values(t: np.ndarray, F: np.ndarray, windows: list[tuple[str, float, 
     into the gap."""
     out: dict[str, list[float]] = {k: [] for k in MARKERS}
     out["kit"] = []
+    out["rw"] = []                      # (word, r dip) pairs: the r dip depends on the word (car ~500, here ~900)
 
     def part(seg, a0, a1):
         lo = int(a0 * len(seg))
@@ -211,7 +223,55 @@ def marker_values(t: np.ndarray, F: np.ndarray, windows: list[tuple[str, float, 
             tail = seg[int(0.6 * len(seg)):, 2]
             if len(tail):
                 out["r"].append(float(np.median(head) - np.min(tail)))
+                out["rw"].append([word, round(float(np.median(head) - np.min(tail)), 1)])
     return out
+
+
+SIBILANT_BAND = (2000.0, 8000.0)    # same band for every voice: recordings are often band-limited, so nothing above 8 kHz counts
+
+
+def sibilant_centroid(x: np.ndarray, sr: int, a: float, b: float) -> float | None:
+    """Where the s's hiss sits, for a word starting with s: the spectral centre of gravity (Hz, 2-8 kHz) of the
+    first run of hissy frames (more energy above 3 kHz than in the voice range below 1.5 kHz, among the loudest hiss) in the word's first
+    quarter second. A clean s hisses at ~5.5-7 kHz; a lisp (th) is flatter and lower. None when no hiss is found."""
+    lo_i, hi_i = int(max(0.0, a) * sr), int(min(len(x) / sr, a + 0.25) * sr)
+    seg = np.asarray(x[lo_i:hi_i], dtype=np.float64)
+    n, hop = int(0.02 * sr), int(0.01 * sr)
+    if len(seg) < 4 * n:
+        return None
+    win = np.hanning(n)
+    frames = [np.abs(np.fft.rfft(seg[i:i + n] * win)) ** 2 for i in range(0, len(seg) - n, hop)]
+    f = np.fft.rfftfreq(n, 1 / sr)
+    P = np.array(frames)
+    high = P[:, f >= 3000].sum(axis=1)
+    low = P[:, (f >= 100) & (f < 1500)].sum(axis=1)
+    hf = high / (high + low + 1e-12)                        # hiss against the voice/room rumble below it
+    loud = high >= high.max() * 10 ** (-12 / 10)             # the strong frames of the hiss, not its fringes
+    hissy = (hf > 0.5) & loud
+    best, i = None, 0
+    while i < len(hissy):                                   # the first run of >= 3 hissy frames
+        if hissy[i]:
+            j = i
+            while j < len(hissy) and hissy[j]:
+                j += 1
+            if j - i >= 3:
+                best = (i, j)
+                break
+            i = j
+        else:
+            i += 1
+    if best is None:
+        return None
+    band = (f >= SIBILANT_BAND[0]) & (f <= min(SIBILANT_BAND[1], 0.95 * sr / 2))
+    spec = P[best[0]:best[1]][:, band].mean(axis=0)
+    if spec.sum() <= 0:
+        return None
+    return float((f[band] * spec).sum() / spec.sum())
+
+
+def lisp_values(x: np.ndarray, sr: int, windows: list[tuple[str, float, float]]) -> list[float]:
+    return [v for word, a, _b in windows if match(word, "lisp") is not None
+            and (v := sibilant_centroid(x, sr, a, _b)) is not None]
 
 
 def measure_clip(path: Path, text: str) -> dict[str, list[float]]:
@@ -229,7 +289,9 @@ def measure_clip(path: Path, text: str) -> dict[str, list[float]]:
     if not windows:
         return {k: [] for k in list(MARKERS) + ["kit"]}
     t, F = formant_track(x, sr)
-    return marker_values(t, F, windows)
+    out = marker_values(t, F, windows)
+    out["lisp"] = [round(v, 1) for v in lisp_values(x, sr, windows)]
+    return out
 
 
 def _spread(vals: list[float]) -> float | None:
@@ -247,6 +309,11 @@ def summarize(per_clip: list[dict[str, list[float]]]) -> dict:
         vals = [v for d in per_clip for v in d.get(k, [])]
         out[k] = {"value": round(float(np.median(vals)), 1) if vals else None, "n": len(vals),
                   "spread": _spread(vals)}
+    by_word: dict[str, list[float]] = {}
+    for d in per_clip:
+        for w, v in d.get("rw", []):
+            by_word.setdefault(w, []).append(v)
+    out["r"]["by_word"] = {w: round(float(np.median(v)), 1) for w, v in by_word.items()}
     kit = [v for d in per_clip for v in d.get("kit", [])]
     pp = out["pinpen"]
     pp["value"] = round(pp["value"] - float(np.median(kit)), 1) if pp["value"] is not None and kit else None
@@ -273,9 +340,21 @@ def baseline(clips: list[tuple[Path, str]]) -> dict:
 # "I" barely glides) and the value is one a real voice can produce (a -500 Hz "glide" is a formant
 # tracking slip, not an accent). Without these, ~13% of eg2's F5 clips — a backend that measures clean
 # on the platter — were flagged from single-line noise.
-MIN_REF = {"price": 100.0, "pinpen": 80.0, "r": 150.0}
+MIN_REF = {"price": 100.0, "pinpen": 80.0, "r": 150.0, "lisp": 4000.0}
 PLAUSIBLE = {"price": (-150.0, 1500.0), "face": (250.0, 1200.0), "r": (-150.0, 1600.0),
-             "pinpen": (-150.0, 600.0), "mouth": (900.0, 2800.0)}
+             "pinpen": (-150.0, 600.0), "mouth": (900.0, 2800.0), "lisp": (3000.0, 7800.0)}
+
+
+def _same_words(acc: dict | None, ref: dict | None) -> tuple[float, float] | None:
+    """The r dip depends on the word ("car" ~500 Hz, "here" ~900 for the same clean voice), so two voices'
+    medians over different word mixes aren't comparable: when both sides measured some of the SAME words,
+    compare only those (median of each side's per-word values). None when they share none."""
+    a = ((acc or {}).get("r") or {}).get("by_word") or {}
+    b = ((ref or {}).get("r") or {}).get("by_word") or {}
+    shared = [w for w in a if w in b]
+    if not shared:
+        return None
+    return float(np.median([a[w] for w in shared])), float(np.median([b[w] for w in shared]))
 
 
 def compare(acc: dict | None, ref: dict | None, ref_label: str = "the base voice") -> dict:
@@ -293,6 +372,9 @@ def compare(acc: dict | None, ref: dict | None, ref_label: str = "the base voice
         v = ((acc or {}).get(k) or {}).get("value")
         r = ((ref or {}).get(k) or {}).get("value")
         row = {"value": v, "ref": r, "flag": None}
+        if k == "r" and (pair := _same_words(acc, ref)):
+            v, r = pair                                    # same words on both sides
+            row["value"], row["ref"] = v, r
         lo, hi = PLAUSIBLE[k]
         if v is not None and not lo <= v <= hi:
             v = None                                       # a tracking slip: treat as not measured
@@ -316,6 +398,10 @@ def compare(acc: dict | None, ref: dict | None, ref_label: str = "the base voice
                 if ratio_close(max(v, 1.0), r) < FLAG_AT["pinpen"]:
                     row["flag"] = (f"“ten / when” sound like “tin / win” (vowel gap {v:.0f} Hz vs {r:.0f} for "
                                    f"{ref_label}) — the pin–pen merger (Southern / Appalachian)")
+            elif k == "lisp":
+                if ratio_close(v, r) < FLAG_AT["lisp"]:
+                    row["flag"] = (f"the s in “say / see / sun” hisses low ({v:.0f} Hz vs {r:.0f} for {ref_label}) "
+                                   "— a lisp, s drifting toward th")
             elif k == "mouth":
                 d = v - r
                 if d > FLAG_AT["mouth"]:
@@ -354,7 +440,7 @@ def targets(source: dict | None, base: dict | None) -> dict:
                 continue
             if label == "base voice" and v < MIN_REF.get(k, -1e9):
                 continue
-            if k in ("price", "r", "pinpen"):
+            if k in ("price", "r", "pinpen", "lisp"):
                 flag = (1 - FLAG_AT[k]) * max(abs(v), MIN_REF[k])
             else:
                 flag = FLAG_AT[k]
@@ -473,7 +559,7 @@ def audit_clips(clips: list[tuple[str, Path, str]], on_progress=None, cancel: li
 # 1.5x past it 0. (Lessac vs Amy scores ~93 this way; a plain closeness score gave it 43.)
 
 def _drift(k: str, v: float, r: float) -> float:
-    if k in ("price", "r", "pinpen"):                       # flag below a ratio of the reference
+    if k in ("price", "r", "pinpen", "lisp"):                       # flag below a ratio of the reference
         return max(0.0, 1 - max(v, 0.0) / r) / (1 - FLAG_AT[k])
     if k in ("face", "mouth"):                              # flag above a difference from it
         return max(0.0, v - r) / FLAG_AT[k]
@@ -487,6 +573,8 @@ def score(acc: dict | None, ref: dict | None) -> dict:
     for k in MARKERS:
         v = ((acc or {}).get(k) or {}).get("value")
         r = ((ref or {}).get(k) or {}).get("value")
+        if k == "r" and (pair := _same_words(acc, ref)):
+            v, r = pair
         lo, hi = PLAUSIBLE[k]
         if v is None or r is None or not lo <= v <= hi or not lo <= r <= hi or r < MIN_REF.get(k, -1e9):
             continue

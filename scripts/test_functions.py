@@ -3102,7 +3102,7 @@ class TestQualifyEditorUi(Sandboxed):
 
 
 class TestAccent(unittest.TestCase):
-    """modules/accent.py: five vowel / r markers vs a General American reference."""
+    """modules/accent.py: vowel / r / s markers vs a General American reference."""
 
     def setUp(self):
         from faily.modules import accent as A
@@ -3113,6 +3113,47 @@ class TestAccent(unittest.TestCase):
         for k in self.A.MARKERS:
             self.assertTrue(any(self.A.is_marker(w, k) for w in words), k)
         self.assertTrue(words & self.A.MARKERS["pinpen"]["kit"])
+
+    def test_lisp_marker_finds_s_words_and_a_th_like_s_is_flagged(self):
+        """S -> TH LISP: the s's hiss centre (2-8 kHz) of a word starting with s. Synthetic hiss: an s sits near
+        6.5 kHz, a th lower; sh / sure words aren't s words; a low centre flags against the reference."""
+        import numpy as np
+        A, sr = self.A, 24000
+        for w in ("SAY", "SO", "SUNNY", "STREET", "SEVEN"):
+            self.assertIsNotNone(A.match(w, "lisp"), w)
+        for w in ("SHE", "SURE", "SCHOOL", "CAR"):
+            self.assertIsNone(A.match(w, "lisp"), w)
+        rng = np.random.default_rng(0)
+
+        def clip(lo, hi):
+            n = int(0.15 * sr)
+            X = np.fft.rfft(rng.normal(size=n))
+            f = np.fft.rfftfreq(n, 1 / sr)
+            X[(f < lo) | (f > hi)] = 0
+            vowel = 0.1 * np.sin(2 * np.pi * 150 * np.arange(6000) / sr)
+            return np.concatenate([np.zeros(2400), 0.2 * np.fft.irfft(X, n), vowel, np.zeros(2400)])
+
+        s_hz = A.sibilant_centroid(clip(5000, 10000), sr, 0.0, 0.4)
+        th_hz = A.sibilant_centroid(clip(1500, 6000), sr, 0.0, 0.4)
+        self.assertGreater(s_hz, 5500)
+        self.assertLess(th_hz, 4600)
+        self.assertIsNone(A.sibilant_centroid(np.zeros(sr), sr, 0.0, 0.4))           # no hiss -> not measured
+        ref = {"lisp": {"value": 6300.0, "n": 3}}
+        self.assertTrue(A.compare({"lisp": {"value": th_hz, "n": 3}}, ref)["flags"])
+        self.assertFalse(A.compare({"lisp": {"value": s_hz, "n": 3}}, ref)["flags"])
+        self.assertLess(A.score({"lisp": {"value": th_hz, "n": 3}}, ref)["markers"]["lisp"], 50)
+
+    def test_r_dip_is_compared_on_the_same_words(self):
+        """The r dip depends on the word (car ~500, here ~900 for one clean voice): a clip whose r words were
+        car/far must not be flagged against a reference median dominated by `here`."""
+        A = self.A
+        base = A.summarize([{"r": [500.0, 900.0, 880.0], "rw": [["CAR", 500.0], ["HERE", 900.0], ["HERE", 880.0]]}])
+        clip = A.summarize([{"r": [480.0, 500.0], "rw": [["CAR", 480.0], ["FAR", 500.0]]}])
+        self.assertEqual(A.compare(clip, base)["flags"], [])                       # pooled medians: 490 / 880 = 0.56 would flag
+        pooled = {"r": {"value": base["r"]["value"], "n": 3}}                      # a reference without per-word values
+        self.assertTrue(A.compare(clip, pooled)["flags"])
+        weak = A.summarize([{"r": [150.0, 200.0], "rw": [["CAR", 150.0], ["FAR", 200.0]]}])
+        self.assertTrue(A.compare(weak, base)["flags"])                            # a really weak r still flags
 
     def ref(self, **over):
         base = {"price": 600.0, "face": 500.0, "r": 750.0, "pinpen": 250.0, "mouth": 1600.0}

@@ -608,7 +608,7 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
                     _render_strategy(c)
 
     def _source_accent():
-        """The accent analysis of the SOURCE voice (the recordings) on the five markers: what the ACCENT score
+        """The accent analysis of the SOURCE voice (the recordings) on the word markers (vowels, r and the s -> th lisp): what the ACCENT score
         measures every configuration's clips against."""
         from faily.modules import accent as A
         src = ((state.get("target") or {}).get("accent")) or {}
@@ -703,7 +703,7 @@ def build_platter_panel(char_name: str, has_transcripts: bool,
             ui.label(f"Hz, measured on the accent sentence (“{A.MARKER_LINE}”) against {base_name} saying it — a "
                      "General American reference (the flags above). SCORE is each clip's distance from the TARGET — the "
                      "recordings where they show the marker, else the base voice — averaged over the clips, so takes "
-                     "that each drift a different way score low. A rough check of five markers, not an accent "
+                     "that each drift a different way score low. A rough check of six markers, not an accent "
                      "classifier.").classes("text-[#555] font-mono text-[9px] leading-snug")
 
     def _blend_editor():

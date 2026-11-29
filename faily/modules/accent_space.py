@@ -41,11 +41,11 @@ ARPA = {"IY": "FLEECE", "IH": "KIT", "EH": "DRESS", "AE": "TRAP", "AA": "LOT", "
         "AW": "MOUTH"}
 NASALS = {"N", "M", "NG"}
 VOWELS = set(ARPA) | {"AH"}
-TIMING = {"rhythm": 6.0, "reduction": 0.15, "flap": 15.0, "contour": 5.0}     # tolerance per timing measure
-TIMING_GROUP = {"rhythm": "timing", "reduction": "timing", "flap": "consonants", "contour": "intonation"}
+TIMING = {"rhythm": 6.0, "reduction": 0.15, "flap": 15.0, "contour": 5.0, "sibilant": 450.0}     # tolerance per timing measure
+TIMING_GROUP = {"rhythm": "timing", "reduction": "timing", "flap": "consonants", "sibilant": "consonants", "contour": "intonation"}
 GROUPS = ["vowels", "glides", "r", "nasals", "timing", "consonants", "intonation"]
 LABELS = {"vowels": "VOWELS", "glides": "GLIDES", "r": "R-COLOUR", "nasals": "BEFORE N", "timing": "TIMING",
-          "consonants": "FLAP", "intonation": "ENDING"}
+          "consonants": "S & FLAP", "intonation": "ENDING"}
 MIN_TOL = 0.3             # never tighter than this (z units)
 TOL_SCATTER = 1.5          # tolerance = this x the target's own token-to-token scatter for the class
 TOL = 0.75                 # vowel-space tolerance: RMS distance in z units that counts as one "flag-width" away
@@ -161,7 +161,7 @@ def _nuclei(t, db, voiced, a: float, b: float, n: int) -> list[tuple[int, int, i
 def measure_clip(path, text: str) -> dict:
     """One clip's raw accent measurements:
     {"tokens": [{"c": class|None, "w": word, "s": stress, "t0", "t1" (s), "f": [F1m,F2m,F3m,F1on,F2on,F1off,F2off]}],
-     "rhythm", "reduction", "flap": [gap ms], "contour"} — numbers None when the clip doesn't show them."""
+     "rhythm", "reduction", "flap": [gap ms], "sibilant": [s hiss centre Hz], "contour"} — numbers None when the clip doesn't show them."""
     import librosa
     import soundfile as sf
 
@@ -171,10 +171,11 @@ def measure_clip(path, text: str) -> dict:
     if x.ndim > 1:
         x = x.mean(axis=1)
     x16 = librosa.resample(x, orig_sr=sr, target_sr=16000) if sr != 16000 else x
-    out = {"tokens": [], "rhythm": None, "reduction": None, "flap": [], "contour": None}
+    out = {"tokens": [], "rhythm": None, "reduction": None, "flap": [], "sibilant": [], "contour": None}
     windows = A.word_windows(x16, text)
     if not windows:
         return out
+    out["sibilant"] = [round(v, 1) for v in A.lisp_values(x, sr, windows)]     # s -> th lisp
     t, F, f0, db = _analyse(x, sr)
     voiced = f0 > 0
     seq = []                                                           # every detected nucleus in time order
@@ -274,7 +275,7 @@ def _class_scatter(tokens: list[list[float]], kind: str, nm: dict) -> float:
 
 
 def _timing_values(clips: list[dict], k: str) -> list[float]:
-    return [v for c in clips for v in ((c.get(k) or []) if k == "flap" else ([c.get(k)] if c.get(k) is not None else []))]
+    return [v for c in clips for v in ((c.get(k) or []) if k in ("flap", "sibilant") else ([c.get(k)] if c.get(k) is not None else []))]
 
 
 def _timing_target(clips: list[dict]) -> dict:
