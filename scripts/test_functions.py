@@ -4631,6 +4631,53 @@ class TestAccentSpace(unittest.TestCase):
         self.assertTrue(all(v[0] == "recordings" for v in t2["classes"].values()))
 
 
+class TestTrainingPath(unittest.TestCase):
+    """modules/training_path.py: a training plan from QUALIFY's remembered clip scores."""
+
+    def entry(self, overall, accent=95.0, issues=(), **parts):
+        fit = {"overall": overall, "clarity": 80.0, "match": 80.0, "melody": 80.0, "pace": 80.0, "creak": 80.0,
+               "sibilance": 80.0, "pitch": 80.0, "accent": accent}
+        fit.update(parts)
+        return {"fit": fit, "issues": list(issues), "accent": {"score": accent}}
+
+    def plan(self, rows, scores, cer=31.0, minutes=10.0):
+        from unittest import mock
+        from faily.modules import training_path as TP
+        rec = {"minutes": minutes, "cer": cer, "clear": cer <= 15, "enough": minutes >= 20}
+        with mock.patch.object(TP.refs, "clip_rows", return_value=rows), \
+             mock.patch.object(TP, "_scores", return_value=scores), \
+             mock.patch.object(TP, "_cached_target", return_value={"cer": cer}), \
+             mock.patch.object(TP.SP, "recordings_profile", return_value=rec), \
+             mock.patch.object(TP.SP, "load_state", return_value=None):
+            return TP.advise("x")
+
+    def row(self, key, origin, backend="f5_tts", seconds=6.0):
+        return {"key": key, "origin": origin, "backend": backend, "seconds": seconds, "active": True}
+
+    def test_weak_inflated_clips_are_left_out_and_the_plan_follows_the_recordings(self):
+        rows = [self.row(f"i{n}", "inflated") for n in range(40)] + [self.row("r1", "recording", "")]
+        scores = {f"i{n}": self.entry(80.0) for n in range(36)}
+        scores["i36"] = self.entry(80.0, accent=60.0)                    # accent drift
+        scores["i37"] = self.entry(80.0, issues=["noise"])               # artifacts
+        scores["i38"] = self.entry(30.0)                                 # low score
+        plan = self.plan(rows, scores)
+        self.assertEqual(plan["weak"], {"i36": "accent", "i37": "artifacts", "i38": "low score"})
+        self.assertEqual(plan["scored"], 39)                             # i39 and r1 unscored
+        self.assertTrue(plan["recordings"]["clear"] is False)
+        self.assertEqual(len(plan["stages"]), 2)                         # mumbly recordings -> a blend stage
+        self.assertEqual(plan["stages"][1]["match"]["pronunciation"], "base")
+        self.assertTrue(any("mumbly" in n for n in plan["notes"]))
+
+    def test_unscored_clips_make_the_advice_provisional(self):
+        rows = [self.row(f"i{n}", "inflated") for n in range(10)]
+        plan = self.plan(rows, {"i0": self.entry(80.0), "i1": self.entry(80.0)})
+        self.assertTrue(plan["provisional"])
+        self.assertTrue(any("no remembered score" in n for n in plan["notes"]))
+
+    def test_no_active_clips_gives_no_plan(self):
+        self.assertIsNone(self.plan([], {}))
+
+
 class TestAccentId(unittest.TestCase):
     """modules/accent_id.py scoring (the classifier itself is not loaded)."""
 

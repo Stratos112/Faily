@@ -25,6 +25,7 @@ from faily.core.settings import (
 from faily.ui.tabs.about_panel import build_about_panel
 from faily.ui.tabs.refs_hub import build_refs_hub
 from faily.ui.tabs.training_data_panel import build_activation_panel
+from faily.ui.tabs.training_path_panel import build_training_path
 from faily.ui.tabs.qualify_dialog import open_qualify_dialog
 from faily.ui.tabs.import_dialog import open_import_dialog
 from faily.ui.tabs.new_character_dialog import open_new_character_dialog
@@ -325,6 +326,14 @@ def build_characters_tab(on_speak, on_change, initial: str | None = None):
                         name, on_change=on_change,
                         goto_references=lambda: (_detail_tab.__setitem__(0, "REFERENCES"), detail_tabs.set_value("REFERENCES")),
                     )
+                    ui.separator().classes("my-2 opacity-10")
+                    with ui.row().classes("items-center gap-1"):
+                        section_label("RECOMMENDED PATH")
+                        ui.icon("info_outline", size="13px").classes("text-[#3a3a3a] cursor-help").tooltip(
+                            "A training plan from how well the clips you have now scored in QUALIFY (recordings and "
+                            "inflated): which clips to leave out, who should teach pronunciation / rhythm / timbre, "
+                            "and the MATCH / learning rate / epochs for each stage.")
+                    build_training_path(name, rebuild=_rebuild_detail, on_change=on_change)
                     ui.separator().classes("my-2 opacity-10")
 
 
