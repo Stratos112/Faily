@@ -13,6 +13,7 @@ from faily.core.characters import (
     list_characters, get_character, get_ref_chain, get_ref_path, build_ref_audio, ref_seconds,
 )
 from faily.core.paths import history_dir
+from faily.ui.tabs.speak_palette import build_speak_palette
 from faily.ui.components import (
     SPLIT_COLUMNS,
     output_panel, section_label, show_error, model_picker, preview_meter,
@@ -172,6 +173,14 @@ def _build_expression(char_state: list[str], _out: dict, _current_char: list[str
                 gen_btn.enable()
                 await asyncio.sleep(0.4)      # server-side: a client JS round trip can time out and skip the cleanup
                 _out["progress_bar"].set_visibility(False)
+
+    def _now():
+        s2 = STAGE2_BACKENDS.get(_stage2[0], {}).get("label", _stage2[0])
+        extra = {"openvoice": f"tau {_ov_tau[0]:g}", "seedvc": f"steps {_svc_steps[0]} · cfg {_svc_cfg[0]:g}"}.get(_stage2[0], "")
+        return {"tab": "EXPRESSION", "label": f"{_engine[0].title()} → {s2}",
+                "sub": " · ".join(x for x in (extra, f"{_max_tokens[0]} tokens", f"{_normalize_db[0]:g} dB") if x),
+                "backend": None, "p1": 0.0, "p2": 0.0, "load": None}
+    _out.setdefault("now", {})["EXPRESSION"] = _now
 
     def _on_stage2(key: str):
         _stage2[0] = key
@@ -496,6 +505,12 @@ def _build_character(char_state: list[str], _out: dict, _current_char: list[str]
             .classes(f"w-full {_BTN}").props("color=amber unelevated")
         )
 
+    def _now():
+        return {"tab": "CHARACTER", "label": "Piper voice model",
+                "sub": f"speed {1 / _length_scale[0]:.2f}× · var {_noise_scale[0]:g}/{_noise_w[0]:g} · pause {_sent_silence[0]:g}s",
+                "backend": None, "p1": 0.0, "p2": 0.0, "load": None}
+    _out.setdefault("now", {})["CHARACTER"] = _now
+
     def refresh():
         opts = _trained_chars()
         val = char_state[0] if char_state[0] in opts else _NO_CHAR
@@ -523,31 +538,48 @@ def _build_oneshot(char_state: list[str], _out: dict, _current_char: list[str]):
         chain = get_ref_chain(name)
         char_info.set_text(ref_counts_text(name) if chain else "⚠  no reference audio")
 
-    def _rebuild_params():
+    def _rebuild_params(initial: tuple[float, float] | None = None):
         params_col.clear()
         cfg = BACKENDS[_backend[0]]
         with params_col:
-            for p, pval in ((cfg["param1"], _param1), (cfg["param2"], _param2)):
-                pval[0] = p["default"]
+            for i, (p, pval) in enumerate(((cfg["param1"], _param1), (cfg["param2"], _param2))):
+                start = initial[i] if initial else p["default"]
+                pval[0] = start
                 with ui.row().classes("items-center gap-1"):
                     section_label(p["label"])
                     ui.icon("info_outline", size="13px").classes("text-[#3a3a3a] cursor-help").tooltip(p["tooltip"])
                 with ui.row().classes("w-full items-center gap-3"):
-                    lbl = ui.label(_fmt(p["default"], p["step"])).classes(
+                    lbl = ui.label(_fmt(start, p["step"])).classes(
                         "font-mono text-[10px] text-amber-400 w-7 shrink-0 text-right"
                     )
                     def _on_slider(e, pv=pval, lb=lbl, st=p["step"]):
                         pv[0] = e.value; lb.set_text(_fmt(e.value, st))
                     ui.slider(
                         min=p["min"], max=p["max"], step=p["step"],
-                        value=p["default"], on_change=_on_slider,
+                        value=start, on_change=_on_slider,
                     ).classes("flex-grow").props("color=amber")
 
-    def _on_backend(key: str):
+    def _on_backend(key: str, initial: tuple[float, float] | None = None):
         _backend[0] = key
         ref_text_row.set_visibility(key == "f5_tts")
         text_hint_label.set_text(BACKENDS[key].get("text_hint", ""))
-        _rebuild_params()
+        _rebuild_params(initial)
+
+    def _load_setup(backend: str, p1: float, p2: float):
+        """From the PALETTE: switch backend and set both sliders to a sampled configuration."""
+        if backend not in BACKENDS:
+            return
+        backend_picker.select(backend, notify=False)
+        _on_backend(backend, (p1, p2))
+
+    def _now():
+        cfg = BACKENDS[_backend[0]]
+        def one(p, v):
+            return f"{p['label'].lower()[:5]} {int(v) if p['step'] >= 1 else f'{v:g}'}"
+        return {"tab": "ZERO SHOT", "label": cfg["label"], "backend": _backend[0],
+                "p1": _param1[0], "p2": _param2[0], "load": _load_setup,
+                "sub": f"{one(cfg['param1'], _param1[0])} · {one(cfg['param2'], _param2[0])}"}
+    _out.setdefault("now", {})["ZERO SHOT"] = _now
 
     async def _generate():
         if char_state[0] == _NO_CHAR:
@@ -613,7 +645,7 @@ def _build_oneshot(char_state: list[str], _out: dict, _current_char: list[str]):
         ref_mode_toggle(lambda: _update_info(char_state[0]) if char_state[0] != _NO_CHAR else None)
 
         _section_row("BACKEND", "Voice cloning engine.")
-        model_picker(BACKENDS, "xtts_v2", _on_backend)
+        backend_picker = model_picker(BACKENDS, "xtts_v2", _on_backend)
 
         params_col = ui.column().classes("w-full gap-4")
 
@@ -685,6 +717,11 @@ def _build_oneshot(char_state: list[str], _out: dict, _current_char: list[str]):
     return refresh
 
 
+def _active_tab_label(tabs) -> str:
+    v = tabs.value
+    return v if isinstance(v, str) else getattr(v, "_props", {}).get("name", "")
+
+
 def build_speak_tab():
     """Returns (refresh_all, select_character)."""
     _exp_state:  list[str] = [_NO_CHAR]
@@ -713,12 +750,19 @@ def build_speak_tab():
                 with ui.tab_panel(shot_tab):
                     r_shot = _build_oneshot(_shot_state, _out, _current_char)
 
-        # ── RIGHT: shared output panel ────────────────────────────────────────
-        pb, ml, mp, st, _, _, ath, sc, rh = output_panel(
-            lambda: history_dir(_current_char[0] if _current_char[0] != _NO_CHAR else None),
-            get_char_name=lambda: _current_char[0] if _current_char[0] != _NO_CHAR else None,
-            tile_output=True,
-        )
+        # ── RIGHT: palette (what's in use) above the shared output panel ──────
+        with ui.column().classes("w-full h-full min-w-0 gap-0 overflow-y-auto"):
+            with ui.column().classes("w-full px-8 pt-6 gap-0"):
+                build_speak_palette(
+                    lambda: _current_char[0] if _current_char[0] != _NO_CHAR else None,
+                    lambda: _out.get("now", {}).get(_active_tab_label(inner_tabs))
+                    and _out["now"][_active_tab_label(inner_tabs)](),
+                )
+            pb, ml, mp, st, _, _, ath, sc, rh = output_panel(
+                lambda: history_dir(_current_char[0] if _current_char[0] != _NO_CHAR else None),
+                get_char_name=lambda: _current_char[0] if _current_char[0] != _NO_CHAR else None,
+                tile_output=True,
+            )
         _out.update(
             progress_bar=pb, model_loader=ml, main_player=mp, status=st,
             add_to_history=ath, set_candidates=sc, reload_history=rh,

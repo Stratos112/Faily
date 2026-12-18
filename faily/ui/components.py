@@ -103,6 +103,18 @@ def model_picker(options: dict, default: str, on_change) -> ui.column:
                         row.on("click", _click)
 
     _rebuild()
+
+    def select(key: str, notify: bool = True):
+        """Select an option from code (e.g. loading saved settings); on_change runs unless notify=False."""
+        if key not in options or not options[key].get("available", True):
+            return
+        _active[0] = key
+        _rebuild()
+        if notify:
+            result = on_change(key)
+            if asyncio.iscoroutine(result):
+                asyncio.ensure_future(result)
+    col.select = select
     return col
 
 
@@ -334,7 +346,7 @@ def output_panel(get_history_dir, get_char_name=None, tile_output: bool = False)
             main_player = None
             status = ui.label("—").classes(_DIM)
             candidates_grid = ui.element("div").classes("w-full grid gap-3").style(
-                "grid-template-columns: repeat(auto-fill, minmax(120px, 1fr))"
+                "grid-template-columns: repeat(auto-fill, minmax(170px, 1fr))"
             )
         else:
             main_player = ui.audio("").classes("w-full rounded")
@@ -483,25 +495,61 @@ def output_panel(get_history_dir, get_char_name=None, tile_output: bool = False)
         _make_row(path, transcript)
 
     def _make_tile(path: Path, transcript: str = ""):
-        playing = [False]
         with ui.column().classes(
-            "relative aspect-square w-full items-center justify-between rounded-lg "
+            "relative w-full items-center rounded-lg "
             "border border-[#1e1e1e] hover:border-[#333] bg-[#111] p-2 gap-1"
         ):
             audio_el = ui.audio(output_url(path)).props("controls=false").classes("hidden")
-            play_btn = ui.button(icon="play_arrow").props("round flat color=amber size=lg")
+            with ui.row().classes("items-center justify-center gap-0 no-wrap"):
+                back_btn = ui.button(icon="replay_5").props("round flat dense color=grey").tooltip("Back 5 s")
+                play_btn = ui.button(icon="play_arrow").props("round flat color=amber size=lg")
+                fwd_btn = ui.button(icon="forward_5").props("round flat dense color=grey").tooltip("Forward 5 s")
+            seek = ui.element("input").props("type=range min=0 max=1000 value=0").classes("w-full").style(
+                "accent-color:#f59e0b; cursor:pointer"
+            )
+            time_lbl = ui.label("0:00 / 0:00").classes("text-[#666] font-mono text-[9px]")
+            with ui.row().classes("w-full items-center gap-1 no-wrap"):
+                vol_btn = ui.button(icon="volume_up").props("flat dense round size=sm color=grey").tooltip("Mute / unmute")
+                vol = ui.element("input").props("type=range min=0 max=100 value=100").classes("flex-grow min-w-0").style(
+                    "accent-color:#f59e0b; cursor:pointer").tooltip("Volume (shared by every output tile)")
 
-            def _toggle(a=audio_el, b=play_btn, st=playing):
-                if st[0]:
-                    a.pause(); b.props("icon=play_arrow"); st[0] = False
-                else:
-                    a.play(); b.props("icon=pause"); st[0] = True
-            play_btn.on_click(_toggle)
-
-            def _on_ended(b=play_btn, st=playing):
-                st[0] = False
-                b.props("icon=play_arrow")
-            audio_el.on("ended", _on_ended)
+            # All client-side: no server round trip per tick, so scrubbing stays smooth.
+            au = (f"(()=>{{const e=getElement({audio_el.id}).$el;"
+                  "return e.tagName==='AUDIO'?e:e.querySelector('audio');})()")
+            sk = f"getElement({seek.id}).$el"
+            tl = f"getElement({time_lbl.id}).$el"
+            pb = f"getElement({play_btn.id}).$el.querySelector('.q-icon')"
+            fmt = "(t=>{t=isFinite(t)?t:0;return Math.floor(t/60)+':'+String(Math.floor(t%60)).padStart(2,'0');})"
+            sync = (f"()=>{{const a={au};const d=isFinite(a.duration)?a.duration:0;"
+                    f"if(document.activeElement!==({sk}))({sk}).value=d?a.currentTime/d*1000:0;"
+                    f"({tl}).textContent={fmt}(a.currentTime)+' / '+{fmt}(d);}}")
+            play_btn.on("click", js_handler=(
+                f"()=>{{const a={au};if(a.paused)a.play();else a.pause();}}"))
+            back_btn.on("click", js_handler=f"()=>{{const a={au};a.currentTime=Math.max(0,a.currentTime-5);}}")
+            fwd_btn.on("click", js_handler=(
+                f"()=>{{const a={au};a.currentTime=Math.min(isFinite(a.duration)?a.duration:1e9,a.currentTime+5);}}"))
+            seek.on("input", js_handler=(
+                f"(ev)=>{{const a={au};if(isFinite(a.duration))a.currentTime=ev.target.value/1000*a.duration;}}"))
+            for ev in ("timeupdate", "loadedmetadata", "durationchange", "seeked"):
+                audio_el.on(ev, js_handler=sync)
+            # volume: one remembered level for every tile; the button mutes without losing the level
+            vi = f"getElement({vol_btn.id}).$el.querySelector('.q-icon')"
+            vs = f"getElement({vol.id}).$el"
+            vol_apply = (f"()=>{{const a={au};let v=100;try{{v=+(localStorage.getItem('failyVol')??100);}}catch(e){{}}"
+                         f"a.volume=Math.min(1,Math.max(0,v/100));({vs}).value=v;"
+                         f"({vi}).textContent=(a.muted||v==0)?'volume_off':v<50?'volume_down':'volume_up';}}")
+            vol.on("input", js_handler=(
+                f"(ev)=>{{const a={au};const v=+ev.target.value;a.volume=v/100;a.muted=false;"
+                "try{localStorage.setItem('failyVol',v);}catch(e){}"
+                f"({vi}).textContent=v==0?'volume_off':v<50?'volume_down':'volume_up';}}"))
+            vol_btn.on("click", js_handler=(
+                f"()=>{{const a={au};a.muted=!a.muted;"
+                f"({vi}).textContent=(a.muted||a.volume==0)?'volume_off':a.volume<0.5?'volume_down':'volume_up';}}"))
+            audio_el.on("loadedmetadata", js_handler=vol_apply)
+            ui.timer(0.3, lambda: ui.run_javascript(f"({vol_apply})()"), once=True)
+            audio_el.on("play", js_handler=f"()=>{{({pb}).textContent='pause';}}")
+            for ev in ("pause", "ended"):
+                audio_el.on(ev, js_handler=f"()=>{{({pb}).textContent='play_arrow';}}")
 
             ui.label(path.stem).classes(
                 "text-[#888] font-mono text-[9px] truncate w-full text-center"
